@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,12 +28,14 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 import zipfile
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # ─────────────────────────── 路径与常量 ───────────────────────────
 
@@ -77,6 +80,76 @@ _STORE: dict = {"version": 1, "projects": [], "scan_roots": [], "settings": {}}
 
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+# ─────────────────────────── 运行日志 ───────────────────────────
+#
+# 黑窗口一关，出过什么错就彻底没了 —— 而「点了没反应」这种问题，
+# 现场信息比什么都值钱。所以落一份轮转日志到 data/app.log：
+# 失败原因、启动参数、未捕获的异常，都在这一个文件里。
+
+LOG_FILE = DATA_DIR / "app.log"
+_LOG_READY = False
+
+
+def _setup_log() -> None:
+    global _LOG_READY
+    if _LOG_READY:
+        return
+    _LOG_READY = True
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lg = logging.getLogger("hub")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False            # 别冒泡到 root，免得被别处重复输出
+    if not lg.handlers:
+        handler = RotatingFileHandler(
+            LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%m-%d %H:%M:%S"))
+        lg.addHandler(handler)
+
+
+def log(msg: str, level: int = logging.INFO) -> None:
+    """
+    记一行日志。
+
+    整个函数包在 try 里 —— 日志是辅助设施，它自己出问题绝不能连累主流程
+    （磁盘满、文件被占用、编码异常，都得当没发生过）。
+    """
+    try:
+        _setup_log()
+        logging.getLogger("hub").log(level, msg)
+        if level >= logging.WARNING:
+            print(f"[{'warn' if level < logging.ERROR else 'err'}] {msg}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def read_log_tail(lines: int = 300) -> dict:
+    """
+    读日志尾部。
+
+    从文件末尾往回读 256KB 再切行 —— 日志轮转到 1MB 时，没必要整个读进内存。
+    """
+    info: dict = {"path": str(LOG_FILE), "lines": [], "size": 0, "exists": LOG_FILE.exists()}
+    if not info["exists"]:
+        return info
+    try:
+        info["size"] = LOG_FILE.stat().st_size
+        with open(LOG_FILE, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            total = f.tell()
+            back = min(total, 256 * 1024)
+            f.seek(total - back)
+            raw = f.read()
+        rows = raw.decode("utf-8", "replace").splitlines()
+        if back < total and rows:
+            rows = rows[1:]            # 首行大概率被截断，丢掉
+        info["lines"] = rows[-max(1, min(lines, 2000)):]
+    except OSError as exc:
+        info["error"] = str(exc)
+    return info
 
 
 def load_store() -> dict:
@@ -644,6 +717,79 @@ def git_detail(record: dict) -> dict:
     return info
 
 
+DIFF_MAX_LINES = 1200      # 再多前端也看不过来，而且大 diff 会把页面拖卡
+DIFF_MAX_CHARS = 260_000
+
+
+def _safe_rel(rel: str) -> str | None:
+    """
+    把前端传来的「仓库内相对路径」收进笼子里。
+
+    这个路径最终会拼成磁盘路径去读文件，所以必须挡掉 `..` 和绝对路径，
+    否则 `?file=../../../Windows/win.ini` 之类就能读到仓库外的东西。
+    """
+    rel = (rel or "").replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        return None
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def git_file_diff(record: dict, rel: str) -> dict:
+    """
+    单个文件的 diff，给提交面板里「点文件名展开」用。
+
+    工作区和暂存区可能同时有改动（改一版 stage 了，又接着改一版），
+    两段都取出来分开标 —— 只给一段的话，用户会以为漏了内容。
+    """
+    out: dict = {"path": rel, "chunks": [], "is_new": False,
+                 "truncated": False, "error": ""}
+    path = (record.get("path") or "").strip()
+    if not path or not os.path.isdir(path):
+        out["error"] = "本地路径不存在"
+        return out
+    safe = _safe_rel(rel)
+    if not safe:
+        out["error"] = "文件路径不合法"
+        return out
+    out["path"] = safe
+
+    # 未跟踪文件没有 diff 可言，直接把内容开头给它看
+    tracked = _git(path, "ls-files", "--error-unmatch", "--", safe, timeout=8) is not None
+    if not tracked:
+        out["is_new"] = True
+        try:
+            size = os.path.getsize(os.path.join(path, safe))
+            with open(os.path.join(path, safe), "r", encoding="utf-8", errors="replace") as f:
+                body = f.read(DIFF_MAX_CHARS)
+        except OSError as exc:
+            out["error"] = f"读不到这个文件：{exc}"
+            return out
+        lines = body.splitlines()
+        if len(lines) > DIFF_MAX_LINES:
+            lines = lines[:DIFF_MAX_LINES]
+            out["truncated"] = True
+        out["chunks"].append({"stage": "new", "lines": lines, "size": size})
+        return out
+
+    for stage, extra in (("work", []), ("index", ["--cached"])):
+        code, text, err = _git_run(
+            path, "diff", "--no-color", "--no-ext-diff", "-U3", *extra, "--", safe, timeout=25)
+        if code != 0:
+            out["error"] = _friendly_git_error(err or text)
+            continue
+        if not text.strip():
+            continue
+        lines = text[:DIFF_MAX_CHARS].splitlines()
+        if len(lines) > DIFF_MAX_LINES:
+            lines = lines[:DIFF_MAX_LINES]
+            out["truncated"] = True
+        out["chunks"].append({"stage": stage, "lines": lines})
+    return out
+
+
 def git_commit(record: dict, message: str, files=None, push: bool = False) -> dict:
     """
     提交（可选顺带推送）。
@@ -690,6 +836,7 @@ def git_commit(record: dict, message: str, files=None, push: bool = False) -> di
 
     # 提交成功。如果还要推送，就接着推 —— 推失败时提交是留着的，要如实告诉用户
     result = {"ok": True, "msg": f"已提交 {len(picked)} 个文件", "error": "", "pushed": False}
+    log(f"提交成功 {os.path.basename(path)}：{msg}（{len(picked)} 个文件）")
     if push:
         pr = git_push(record)
         result["pushed"] = pr["ok"]
@@ -731,6 +878,8 @@ def git_push(record: dict) -> dict:
             }
     else:
         result = {"ok": False, "error": _friendly_git_error(err or out)}
+    if result.get("ok"):
+        log(f"推送 {os.path.basename(path)}：{result['msg']}")
     result["detail"] = git_detail(record)
     return result
 
@@ -759,6 +908,8 @@ def git_pull(record: dict) -> dict:
         changed = "已经是最新的" if "Already up to date" in (out + err) or "Already up-to-date" in (out + err) \
             else "已拉取更新"
         result = {"ok": True, "msg": changed, "error": ""}
+    if result.get("ok"):
+        log(f"拉取 {os.path.basename(path)}：{result['msg']}")
     result["detail"] = git_detail(record)
     return result
 
@@ -1310,6 +1461,7 @@ def release_publish(record: dict, payload: dict) -> dict:
     if renamed:
         msg += "；" + "、".join(f"{r['from']} 改名为 {r['to']}" for r in renamed)
 
+    log(f"Release {slug} {msg}")
     return {
         "ok": True,
         "msg": msg,
@@ -1359,6 +1511,7 @@ def release_edit(record: dict, payload: dict) -> dict:
 
     # 草稿发布后远端才有真 tag，拉回本地让 git tag 也能看到
     _git_run(path, *_gh_helper_args(), "fetch", "--tags", "--quiet", timeout=60)
+    log(f"Release {slug} {done}")
     return {"ok": True, "msg": done, "state": release_state(record)}
 
 
@@ -1853,6 +2006,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True, "data": data, "msg": msg})
 
     def _fail(self, msg: str, code: int = 400) -> None:
+        # 失败的请求全记一笔 —— 「点了没反应」的时候，这是唯一的线索来源
+        log(f"{self.command} {urlparse(self.path).path} → {code}：{msg}", logging.WARNING)
         self._json({"ok": False, "error": msg}, code)
 
     def _body(self) -> dict:
@@ -1869,25 +2024,45 @@ class Handler(BaseHTTPRequestHandler):
 
     # —— 路由 ——
     def do_GET(self):  # noqa: N802
-        path = urlparse(self.path).path
-        if path.startswith("/api/"):
-            return self._api_get(path)
-        return self._static(path)
+        try:
+            path = urlparse(self.path).path
+            if path.startswith("/api/"):
+                return self._api_get(path)
+            return self._static(path)
+        except Exception:  # noqa: BLE001
+            self._boom()
 
     def do_POST(self):  # noqa: N802
-        path = urlparse(self.path).path
-        return self._api_post(path)
-
-    def do_PATCH(self):  # noqa: N802
-        return self.do_POST(True)
+        try:
+            path = urlparse(self.path).path
+            return self._api_post(path)
+        except Exception:  # noqa: BLE001
+            self._boom()
 
     def do_DELETE(self):  # noqa: N802
-        path = urlparse(self.path).path
-        m = re.fullmatch(r"/api/projects/([0-9a-f]+)", path)
-        if m:
-            ok = delete_project(m.group(1))
-            return self._ok({"deleted": ok}) if ok else self._fail("项目不存在", 404)
-        return self._fail("未知接口", 404)
+        try:
+            path = urlparse(self.path).path
+            m = re.fullmatch(r"/api/projects/([0-9a-f]+)", path)
+            if m:
+                ok = delete_project(m.group(1))
+                return self._ok({"deleted": ok}) if ok else self._fail("项目不存在", 404)
+            return self._fail("未知接口", 404)
+        except Exception:  # noqa: BLE001
+            self._boom()
+
+    def _boom(self) -> None:
+        """
+        兜底：任何没预料到的异常都要落到日志里。
+
+        以前这种情况只会让请求悬空、前端转圈，用户看到的就是「点了没反应」，
+        而现场信息随进程一起消失。现在至少有 traceback 可查。
+        """
+        log(f"{self.command} {urlparse(self.path).path} 未捕获异常：\n"
+            f"{traceback.format_exc()}", logging.ERROR)
+        try:
+            self._fail("服务内部出错了，详情见 data/app.log", 500)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _static(self, path: str) -> None:
         if path in ("/", ""):
@@ -1909,15 +2084,31 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/env":
             force = "force=1" in (self.path.split("?", 1) + [""])[1]
             return self._ok(env_check(force=force))
+        if path == "/api/log":
+            qs = (self.path.split("?", 1) + [""])[1]
+            m = re.search(r"lines=(\d+)", qs)
+            want = int(m.group(1)) if m else 300
+            data = read_log_tail(want)
+            return self._ok(data)
         m = re.fullmatch(r"/api/projects/([0-9a-f]+)/git", path)
         if m:
             rec = find_project(m.group(1))
             if not rec:
                 return self._fail("项目不存在", 404)
             return self._ok(git_detail(rec))
+        m = re.fullmatch(r"/api/projects/([0-9a-f]+)/diff", path)
+        if m:
+            rec = find_project(m.group(1))
+            if not rec:
+                return self._fail("项目不存在", 404)
+            qs = (self.path.split("?", 1) + [""])[1]
+            rel = parse_qs(qs).get("file", [""])[0]
+            if not rel:
+                return self._fail("没指定要看哪个文件")
+            return self._ok(git_file_diff(rec, rel))
         return self._fail("未知接口", 404)
 
-    def _api_post(self, path: str, patched: bool = False) -> None:
+    def _api_post(self, path: str) -> None:
         payload = self._body()
 
         # 新增 / 编辑
@@ -2113,6 +2304,8 @@ def open_window(url: str) -> None:
 
 def main() -> None:
     load_store()
+    log(f"──── 启动 pid={os.getpid()} python={sys.version.split()[0]}"
+        f" 平台={sys.platform} 清单={STORE_FILE}")
 
     # 已有实例在跑？直接再开一个窗口，不再起新服务
     if RUNTIME_FILE.exists():
@@ -2122,6 +2315,7 @@ def main() -> None:
             if old_port and port_in_use(old_port):
                 url = f"http://{HOST}:{old_port}/"
                 print(f"{APP_NAME} 已在运行：{url}")
+                log(f"已有实例在跑，只开窗口：{url}")
                 open_window(url)
                 return
         except Exception:  # noqa: BLE001
@@ -2129,6 +2323,7 @@ def main() -> None:
 
     port = pick_port()
     url = f"http://{HOST}:{port}/"
+    log(f"监听 {url}")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     RUNTIME_FILE.write_text(
@@ -2164,6 +2359,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n再见 🌿")
     finally:
+        log("──── 退出")
         httpd.server_close()
         try:
             RUNTIME_FILE.unlink(missing_ok=True)

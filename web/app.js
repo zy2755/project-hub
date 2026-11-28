@@ -548,7 +548,14 @@ function renderPicker() {
 
 /* ───────── 提交与推送面板 ───────── */
 
-const CM = { id: null, detail: null, picked: new Set(), busy: null };
+const CM = {
+  id: null,
+  detail: null,
+  picked: new Set(),
+  busy: null,
+  open: new Set(),      // 哪些文件展开了 diff
+  diffs: new Map(),     // path -> 已拉到的 diff，重复点开不用再请求
+};
 
 // 状态字母配色，跟 .cm-st.* 对应
 const KIND_CLS = { M: 'm', A: 'a', D: 'd', R: 'r', C: 'c', T: 't', U: 'u', '?': 'q' };
@@ -558,6 +565,8 @@ async function openCommit(p) {
   CM.detail = null;
   CM.picked = new Set();
   CM.busy = null;
+  CM.open = new Set();
+  CM.diffs = new Map();
   $('#cmTitle').textContent = p.name;
   $('#cmSub').textContent = p.path || '';
   $('#cmMsg').value = '';
@@ -661,15 +670,76 @@ function renderFiles(d) {
       f.add ? `<i class="add">+${f.add}</i>` : (f.untracked ? '<i class="add">新增</i>' : ''),
       f.del ? `<i class="del">−${f.del}</i>` : '',
     ].filter(Boolean).join('');
-    return `<label class="cm-file ${on ? '' : 'off'}" title="${esc(f.label)}：${esc(f.path)}">
-      <input type="checkbox" data-file="${esc(f.path)}" ${on ? 'checked' : ''}>
-      <span class="cm-st ${cls}" title="${esc(f.label)}${f.staged ? '（已暂存）' : ''}">${esc(f.kind)}</span>
-      <span class="cm-fp">${esc(f.path)}</span>
-      <span class="cm-num">${num}</span>
-    </label>`;
+    const opened = CM.open.has(f.path);
+    return `<div class="cm-item">
+      <div class="cm-line">
+        <label class="cm-file ${on ? '' : 'off'}" title="${esc(f.label)}：${esc(f.path)}">
+          <input type="checkbox" data-file="${esc(f.path)}" ${on ? 'checked' : ''}>
+          <span class="cm-st ${cls}" title="${esc(f.label)}${f.staged ? '（已暂存）' : ''}">${esc(f.kind)}</span>
+          <span class="cm-fp">${esc(f.path)}</span>
+          <span class="cm-num">${num}</span>
+        </label>
+        <button class="cm-eye${opened ? ' on' : ''}" data-diff="${esc(f.path)}"
+          title="${opened ? '收起改动' : '看这个文件改了什么'}">${icon('i-eye')}</button>
+      </div>
+      ${opened ? diffPanel(f.path) : ''}
+    </div>`;
   }).join('');
 
   box.scrollTop = sc;
+}
+
+/* ── 单文件 diff：点眼睛图标才请求，看过的缓存住 ── */
+
+function diffPanel(path) {
+  const d = CM.diffs.get(path);
+  if (!d) return '<div class="cm-patch"><div class="cm-dwait">正在读取改动…</div></div>';
+  if (d.error) return `<div class="cm-patch"><div class="cm-derr">${esc(d.error)}</div></div>`;
+  if (!(d.chunks || []).length) {
+    return '<div class="cm-patch"><div class="cm-dwait">这个文件没有可显示的差异</div></div>';
+  }
+  const body = d.chunks.map((c) => {
+    const label = c.stage === 'work' ? '未暂存' : (c.stage === 'index' ? '已暂存' : '新文件');
+    const size = c.size ? ` · ${relSize(c.size)}` : '';
+    return `<div class="cm-dhd">${label}${size}</div>
+      <pre class="cm-dpre">${(c.lines || []).map(diffLine).join('')}</pre>`;
+  }).join('');
+  const tail = d.truncated ? '<div class="cm-dhd">内容太长，只显示前面一部分</div>' : '';
+  return `<div class="cm-patch">${body}${tail}</div>`;
+}
+
+function diffLine(ln) {
+  const s = String(ln ?? '');
+  let cls = '';
+  if (s.startsWith('@@')) cls = 'h';
+  else if (s.startsWith('+++') || s.startsWith('---')
+    || s.startsWith('diff ') || s.startsWith('index ') || s.startsWith('new file')) cls = 'meta';
+  else if (s.startsWith('+')) cls = 'a';
+  else if (s.startsWith('-')) cls = 'd';
+  // 空行在 block 布局里会塌成 0 高，塞个空格撑住
+  const body = s === '' ? ' ' : esc(s);
+  return `<span class="dl${cls ? ' ' + cls : ''}">${body}</span>`;
+}
+
+async function toggleDiff(path) {
+  if (!CM.detail) return;
+  if (CM.open.has(path)) {
+    CM.open.delete(path);
+    renderFiles(CM.detail);
+    return;
+  }
+  CM.open.add(path);
+  renderFiles(CM.detail);
+  if (CM.diffs.has(path)) return;      // 看过就不重复请求
+
+  try {
+    const d = await api(`/api/projects/${CM.id}/diff?file=${encodeURIComponent(path)}`);
+    CM.diffs.set(path, d);
+  } catch (e) {
+    CM.diffs.set(path, { error: e.message, chunks: [] });
+  }
+  // 等请求这段时间里用户可能又收起了，收起就别重绘
+  if (CM.open.has(path)) renderFiles(CM.detail);
 }
 
 function renderRecent(d) {
@@ -1185,6 +1255,13 @@ function bind() {
     else CM.picked.delete(cb.dataset.file);
     renderCommit();
   });
+  // 点眼睛图标展开 / 收起这个文件的 diff（列表是重绘的，用委托）
+  $('#cmFiles').addEventListener('click', (e) => {
+    const eye = e.target.closest('[data-diff]');
+    if (!eye) return;
+    e.preventDefault();
+    toggleDiff(eye.dataset.diff);
+  });
   $('#cmFilesHead').addEventListener('change', (e) => {
     if (e.target.id !== 'cmAll') return;
     const files = CM.detail?.files || [];
@@ -1297,6 +1374,16 @@ function bind() {
       .catch(() => toast('复制失败，手动输入这条命令', true));
   });
 
+  // 运行日志
+  $('#logBtn').addEventListener('click', openLog);
+  $('#logRefresh').addEventListener('click', loadLog);
+  $('#logCopy').addEventListener('click', () => {
+    const p = $('#logPath').textContent.split('（')[0].trim();
+    if (p) copyPath(p);
+  });
+  $$('[data-close-log]').forEach((b) =>
+    b.addEventListener('click', () => { $('#logOverlay').hidden = true; }));
+
   // 主题
   $('#themeBtn').addEventListener('click', () => {
     const cur = document.documentElement.dataset.theme;
@@ -1365,6 +1452,32 @@ async function checkEnv() {
     <button class="env-x" id="envClose" title="这次先不看了">${icon('i-close')}</button>
   </div>`;
   bar.hidden = false;
+}
+
+/* ───────── 运行日志 ─────────
+   data/app.log 的查看器。不是给日常看的，是出问题时把现场贴出来的地方。 */
+
+async function openLog() {
+  $('#logOverlay').hidden = false;
+  await loadLog();
+}
+
+async function loadLog() {
+  const body = $('#logBody');
+  body.textContent = '读取中…';
+  try {
+    const d = await api('/api/log?lines=400');
+    if (!d.exists) {
+      $('#logPath').textContent = d.path || '';
+      body.textContent = '还没有日志文件 —— 服务刚起来，或者一直没什么可记的。';
+      return;
+    }
+    $('#logPath').textContent = `${d.path}（${relSize(d.size)}）`;
+    body.textContent = (d.lines || []).join('\n') || '（空）';
+    body.scrollTop = body.scrollHeight;      // 默认停在最新的那条
+  } catch (e) {
+    body.textContent = '读不到日志：' + e.message;
+  }
 }
 
 /* ───────── 启动 ───────── */
