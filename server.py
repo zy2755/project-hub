@@ -39,9 +39,20 @@ from urllib.parse import parse_qs, urlparse
 
 # ─────────────────────────── 路径与常量 ───────────────────────────
 
-APP_DIR = Path(__file__).resolve().parent
+# 两种运行形态要区分开：
+#   源码跑   → 一切都在 server.py 所在目录
+#   打包 exe → web/ 被塞进 PyInstaller 的临时解压目录（sys._MEIPASS），
+#              **每次启动都会换路径**；而 data/ 必须留在 exe 旁边，
+#              否则一关程序，登记的项目清单就跟着临时目录一起没了。
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    RES_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    APP_DIR = Path(sys.executable).resolve().parent
+else:
+    RES_DIR = APP_DIR = Path(__file__).resolve().parent
+
 DATA_DIR = APP_DIR / "data"
-WEB_DIR = APP_DIR / "web"
+WEB_DIR = RES_DIR / "web"
 STORE_FILE = DATA_DIR / "projects.json"
 RUNTIME_FILE = DATA_DIR / "runtime.json"
 
@@ -1575,6 +1586,169 @@ def scan_for_repos(root: str, max_depth: int = 3, limit: int = 500) -> list[dict
     return found
 
 
+# ─────────────────────────── 批量修路径 ───────────────────────────
+#
+# 场景：`D:\git克隆` 改名了、或者换机器后盘符从 D 变成 E。
+# 几十条记录的路径全部失效，一条条点「编辑」改到崩溃。
+#
+# 做法：找出所有「文件夹已经不在了」的项目，求它们的共同父目录当旧根，
+# 用户只填新根，剩下按前缀替换重算 —— 再逐个校验新路径是否真的存在。
+# 校验这一步不能省：算出来看着对、实际不存在的情况很常见（比如只搬了一半）。
+
+
+def _norm_cmp(path: str) -> str:
+    """Windows 路径大小写不敏感，比较前统一口径。"""
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _under(path: str, root: str) -> bool:
+    """path 是不是在 root 里面（含相等）。Windows 大小写不敏感。"""
+    p, r = _norm_cmp(path), _norm_cmp(root).rstrip("\\/")
+    return bool(r) and (p == r or p.startswith(r + os.sep))
+
+
+def _common_root(paths: list[str]) -> str:
+    """
+    猜一组路径的「共同旧根」。
+
+    不能用「取所有路径的公共前缀」那种写法 —— 项目散在 C: 和 D: 时公共前缀是空的，
+    可实际上其中一大半都在 D:\\git克隆 下面。所以改成投票：
+    把所有可能的上级目录当候选，谁能覆盖最多的失效项目就选谁，
+    覆盖数一样时选层级更深的（更精确，但也只到父目录，不会把项目自己也当成根）。
+    """
+    paths = [os.path.normpath(p) for p in paths if p]
+    if not paths:
+        return ""
+    cands: set[str] = set()
+    for p in paths:
+        parts = Path(p).parts
+        for i in range(1, len(parts)):          # 只到父级，不含路径本身
+            cands.add(os.path.join(*parts[:i]))
+
+    best, best_key = "", (0, 0)
+    for c in cands:
+        cover = sum(1 for p in paths if _under(p, c))
+        key = (cover, len(Path(c).parts))
+        if key > best_key:
+            best, best_key = c, key
+    return best
+
+
+def _rebase(old_path: str, old_root: str, new_root: str) -> str:
+    """把 old_path 里以 old_root 开头的那一段换成 new_root，不在其下返回空串。"""
+    if not old_root or not new_root:
+        return ""
+    o = os.path.normpath(old_path)
+    r = os.path.normpath(old_root).rstrip("\\/")
+    if not r:
+        return ""
+    if _norm_cmp(o) == _norm_cmp(r):
+        return os.path.normpath(new_root)
+    prefix = r + os.sep
+    if not _norm_cmp(o).startswith(_norm_cmp(prefix)):
+        return ""
+    tail = o[len(prefix):]
+    return os.path.normpath(os.path.join(os.path.normpath(new_root), tail))
+
+
+def _missing_paths() -> list[dict]:
+    """实时扫一遍清单，挑出磁盘上已经不存在的路径（不依赖探测缓存，可能过期）。"""
+    with _LOCK:
+        rows = [dict(p) for p in _STORE["projects"]]
+    return [p for p in rows if p.get("path") and not os.path.isdir(str(p["path"]))]
+
+
+def path_repair_plan(old_root: str = "", new_root: str = "") -> dict:
+    """算出「旧根 → 新根」的替换方案，一条都不落盘。"""
+    bad = _missing_paths()
+    guess = _common_root([str(p["path"]) for p in bad])
+    old_root = (old_root or "").strip().strip('"')
+    new_root = (new_root or "").strip().strip('"')
+    if not old_root:
+        old_root = guess
+
+    items = []
+    for p in bad:
+        old = str(p["path"])
+        new = _rebase(old, old_root, new_root) if (old_root and new_root) else ""
+        # 前缀对不上时退一步：新根下面有没有同名文件夹？
+        # 换了盘、或者中途改过上级目录名，这条能救回来。名字对上了才用，
+        # 而且新路径会原样显示给用户确认，不会偷偷改。
+        by_name = False
+        if not new and new_root:
+            cand = os.path.normpath(os.path.join(os.path.normpath(new_root),
+                                                 os.path.basename(old.rstrip("\\/"))))
+            if os.path.isdir(cand):
+                new, by_name = cand, True
+
+        if not old_root or not new_root:
+            note, state = "填上新位置才能算", "wait"
+        elif not new:
+            note, state = "", "skip"
+        elif os.path.isdir(new):
+            note, state = ("按文件夹名对新根，确认一下对不对" if by_name else ""), "ok"
+        else:
+            note, state = "", "gone"
+        items.append({
+            "id": p["id"],
+            "name": p.get("name") or os.path.basename(old),
+            "old_path": old,
+            "new_path": new,
+            "state": state,
+            "note": note,
+        })
+
+    # 能修的排前面 —— 打开弹窗第一眼该看到「可以做点什么」
+    order = {"ok": 0, "gone": 1, "skip": 2, "wait": 3}
+    items.sort(key=lambda x: (order.get(x["state"], 9), x["name"].lower()))
+    return {
+        "items": items,
+        "old_root": old_root,
+        "old_root_guess": guess,
+        "new_root": new_root,
+        "total": len(_STORE["projects"]),
+        "missing": len(bad),
+    }
+
+
+def path_repair_apply(items: list[dict]) -> dict:
+    """
+    落盘。前端送来的是「我自己确认过的 id + 新路径」，
+    但后端还是要再查一遍目录在不在 —— 前端那一眼可能是几分钟前的。
+    """
+    done: list[dict] = []
+    skipped: list[dict] = []
+    with _LOCK:
+        for it in items or []:
+            pid = str(it.get("id") or "")
+            raw = str(it.get("path") or "").strip().strip('"')
+            # 空串不能直接 normpath —— Windows 上 normpath("") 是 "."，
+            # 而 "." 又真的存在，于是一个空路径会被当成合法值写进清单。
+            if not raw or not os.path.isabs(raw):
+                skipped.append({"id": pid, "why": "路径无效"})
+                continue
+            new = os.path.normpath(raw)
+            rec = find_project(pid)
+            if not rec:
+                skipped.append({"id": pid, "why": "记录不存在"})
+                continue
+            if not os.path.isdir(new):
+                skipped.append({"id": pid, "name": rec.get("name"), "why": "文件夹不存在"})
+                continue
+            old = rec.get("path")
+            rec["path"] = new
+            _PROBE_CACHE.pop(pid, None)
+            done.append({"id": pid, "name": rec.get("name"), "from": old, "to": new})
+        if done:
+            save_store()
+
+    msg = f"已修复 {len(done)} 个项目路径" if done else "没有改动任何项目"
+    if skipped:
+        msg += f"；{len(skipped)} 个跳过（{skipped[0]['why']}）"
+    log(f"批量修路径：改好 {len(done)} 个，跳过 {len(skipped)} 个")
+    return {"ok": True, "msg": msg, "done": done, "skipped": skipped}
+
+
 # ─────────────────────────── 数据操作 ───────────────────────────
 
 def find_project(pid: str) -> dict | None:
@@ -1659,6 +1833,10 @@ def state_payload(probe: bool = False) -> dict:
         "mismatch": sum(1 for i in items if (i["status"] or {}).get("match") is False),
         "linked": sum(1 for i in items if i.get("github")),
         "unlinked": sum(1 for i in items if not i.get("github")),
+        # 上面那个 missing 来自探测缓存（可能还没探测、也可能过期）；
+        # 这一个是真的去看目录在不在，用来决定「批量修路径」的提示条要不要出现。
+        "missing_paths": sum(
+            1 for i in items if i.get("path") and not os.path.isdir(str(i["path"]))),
     }
     return {"projects": items, "stats": stats, "scan_roots": scan_roots, "web_dir": str(WEB_DIR)}
 
@@ -2090,6 +2268,10 @@ class Handler(BaseHTTPRequestHandler):
             want = int(m.group(1)) if m else 300
             data = read_log_tail(want)
             return self._ok(data)
+        if path == "/api/repair-paths":
+            qs = parse_qs((self.path.split("?", 1) + [""])[1])
+            return self._ok(path_repair_plan(
+                (qs.get("old_root") or [""])[0], (qs.get("new_root") or [""])[0]))
         m = re.fullmatch(r"/api/projects/([0-9a-f]+)/git", path)
         if m:
             rec = find_project(m.group(1))
@@ -2139,6 +2321,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/probe-all":
             return self._ok(state_payload(probe=True))
+
+        # 批量修路径：plan 只算不落盘，apply 真改
+        if path == "/api/repair-paths":
+            action = (payload.get("action") or "plan").strip()
+            if action == "plan":
+                return self._ok(path_repair_plan(
+                    (payload.get("old_root") or "").strip(),
+                    (payload.get("new_root") or "").strip(),
+                ))
+            if action == "apply":
+                items = payload.get("items") or []
+                if not isinstance(items, list):
+                    return self._fail("参数格式不对")
+                res = path_repair_apply(items)
+                return self._ok(
+                    {"done": res["done"], "skipped": res["skipped"]}, res["msg"])
+            return self._fail(f"未知操作：{action}")
 
         # 提交 / 推送 / 拉取：一个入口，用 action 区分
         m = re.fullmatch(r"/api/projects/([0-9a-f]+)/git", path)
@@ -2367,5 +2566,32 @@ def main() -> None:
             pass
 
 
+def _fatal(msg: str) -> None:
+    """
+    启动失败时的最后一道门。
+
+    打包成 --noconsole 的 exe 后，双击启动是没有任何窗口的：
+    端口全占、权限不足、清单损坏，用户只会看到「什么都没发生」。
+    这里用系统弹窗把原因说出来，比静默退出强得多。
+    """
+    log(f"启动失败：{msg}", logging.ERROR)
+    try:
+        if IS_WIN:
+            ctypes.windll.user32.MessageBoxW(
+                None, f"{msg}\n\n日志：{LOG_FILE}", f"{APP_NAME} 启动失败", 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"[fatal] {msg}")
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as exc:
+        # pick_port 用 SystemExit("18800-18839 全被占用…") 表示起不来
+        if isinstance(exc.code, str) and exc.code:
+            _fatal(exc.code)
+        raise
+    except BaseException as exc:  # noqa: BLE001
+        _fatal(f"{exc.__class__.__name__}: {exc}")
+        raise SystemExit(1)

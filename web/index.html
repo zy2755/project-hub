@@ -89,6 +89,12 @@
     </header>
 
     <div class="stats" id="stats"></div>
+    <!-- 有项目路径失效时才出现：一条通往「批量修复」的入口 -->
+    <div class="repair-tip" id="repairTip" hidden>
+      <svg class="ico"><use href="#i-alert"></use></svg>
+      <span id="repairTipTxt"></span>
+      <button class="rp-go" id="repairOpen">批量修复</button>
+    </div>
     <!-- 环境自检：缺 git / gh 或没登录时才出现，平时不占位置 -->
     <div class="envbar" id="envBar" hidden></div>
     <div class="content" id="content"></div>
@@ -200,6 +206,41 @@
     <div class="modal-foot">
       <button class="btn" data-close-picker>取消</button>
       <button class="btn primary" id="pickConfirm">选择此文件夹</button>
+    </div>
+  </div>
+</div>
+
+<!-- ───── 批量修复路径弹窗 ───── -->
+<div class="overlay" id="repairOverlay" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <div class="cm-head">
+        <h2>批量修复项目路径</h2>
+        <div class="cm-sub" id="rpSub">把一批项目的旧目录前缀换成新目录，一次改完</div>
+      </div>
+      <button class="icon-btn" data-close-repair><svg class="ico"><use href="#i-close"></use></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="rp-roots">
+        <div class="field">
+          <label>旧位置 <span class="rel-tip">原来放在哪</span></label>
+          <input id="rpOld" placeholder="例如 D:\git克隆" spellcheck="false" autocomplete="off">
+        </div>
+        <div class="field">
+          <label>新位置 <span class="rel-tip">现在放在哪</span></label>
+          <div class="row">
+            <input id="rpNew" placeholder="例如 E:\git克隆" spellcheck="false" autocomplete="off">
+            <button type="button" class="btn sm" id="rpPick">浏览…</button>
+          </div>
+        </div>
+      </div>
+      <div class="rp-hint" id="rpHint"></div>
+      <div class="rp-list" id="rpList"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="grow" id="rpInfo"></span>
+      <button class="btn" data-close-repair>取消</button>
+      <button class="btn primary" id="rpApply" disabled>应用</button>
     </div>
   </div>
 </div>

@@ -5,7 +5,7 @@
 
 const S = {
   projects: [],
-  stats: { total: 0, dirty: 0, ahead: 0, missing: 0, mismatch: 0, linked: 0, unlinked: 0 },
+  stats: { total: 0, dirty: 0, ahead: 0, missing: 0, mismatch: 0, linked: 0, unlinked: 0, missing_paths: 0 },
   scanRoots: [],
   filter: 'all',
   tag: '',
@@ -228,6 +228,7 @@ function renderStats() {
       </span>
     </button>`;
   }).join('');
+  renderRepairTip();
 }
 
 function badgesFor(p) {
@@ -544,6 +545,123 @@ function renderPicker() {
 
   $('#pickConfirm').disabled = !d.path;
   $('#dirList').scrollTop = 0;
+}
+
+/* ───────── 批量修路径 ───────── */
+
+// 旧根 → 新根，一次改一批。
+// 「新位置有没有这个文件夹」由后端算，因为只有它能真的去 stat 磁盘。
+const RP = { data: null, picked: new Set(), busy: false };
+let rpTimer;
+
+const RP_STATE = {
+  ok: ['ok', '可修复'],
+  gone: ['danger', '新位置没有它'],
+  skip: ['', '旧根下没有它'],
+  wait: ['', '等新位置'],
+};
+
+function renderRepairTip() {
+  const n = S.stats.missing_paths || 0;
+  const tip = $('#repairTip');
+  tip.hidden = n === 0;
+  if (n === 0) return;
+  $('#repairTipTxt').textContent =
+    `${n} 个项目的文件夹找不到了 —— 可能是挪了位置、改了名，或者换了盘`;
+}
+
+async function openRepair() {
+  RP.picked = new Set();
+  RP.data = null;
+  $('#rpOld').value = '';
+  $('#rpNew').value = '';
+  $('#rpList').innerHTML = '<div class="empty-sm">正在检查…</div>';
+  $('#rpApply').textContent = '应用';
+  $('#rpApply').disabled = true;
+  $('#repairOverlay').hidden = false;
+  await rpPlan({ fillOld: true });
+}
+
+async function rpPlan({ oldRoot, newRoot, fillOld = false } = {}) {
+  const oldVal = oldRoot !== undefined ? oldRoot : $('#rpOld').value.trim();
+  const newVal = newRoot !== undefined ? newRoot : $('#rpNew').value.trim();
+  const qs = new URLSearchParams({ old_root: oldVal, new_root: newVal });
+  try {
+    const d = await api('/api/repair-paths?' + qs.toString());
+    RP.data = d;
+    // 只在这个弹窗刚打开、旧位置还空着时，把推断值填进去 ——
+    // 之后用户自己清空就不该被抢回去
+    if (fillOld && !oldVal) $('#rpOld').value = d.old_root || '';
+    // 每次重算都默认勾上所有「能修的」，用户随后可以取消某几条
+    RP.picked = new Set(d.items.filter((x) => x.state === 'ok').map((x) => x.id));
+    renderRepair();
+  } catch (e) {
+    $('#rpList').innerHTML = `<div class="empty-sm">${esc(e.message)}</div>`;
+  }
+}
+
+function renderRepair() {
+  const d = RP.data;
+  if (!d) return;
+  const okCount = d.items.filter((x) => x.state === 'ok').length;
+
+  $('#rpSub').textContent = d.items.length
+    ? `${d.items.length} 个项目路径失效`
+    : '没有路径失效的项目';
+  $('#rpHint').textContent = !d.old_root
+    ? '没能从这些失效项目里推断出共同的旧位置 —— 手动填一下「旧位置」；或者直接选好「新位置」，我会按文件夹名试着对号'
+    : (d.new_root && !d.items.some((x) => x.state === 'ok')
+      ? '填的新位置下没能对上号 —— 确认一下新旧目录的层级是否一致（比如都是 ...\\git克隆\\项目名）'
+      : '');
+
+  $('#rpList').innerHTML = d.items.length ? d.items.map((x) => {
+    const [cls, label] = RP_STATE[x.state] || ['', ''];
+    const can = x.state === 'ok';
+    const on = RP.picked.has(x.id);
+    return `<label class="rp-row ${can ? '' : 'off'}">
+      <input type="checkbox" data-rp="${esc(x.id)}" ${on ? 'checked' : ''} ${can ? '' : 'disabled'}>
+      <div class="rp-body">
+        <div class="rp-top">
+          <span class="rp-name">${esc(x.name)}</span>
+          <span class="rp-badge ${cls}">${esc(label)}${x.note ? ' · ' + esc(x.note) : ''}</span>
+        </div>
+        <div class="rp-path" title="${esc(x.old_path)}">${esc(x.old_path)}</div>
+        ${x.new_path ? `<div class="rp-path new" title="${esc(x.new_path)}">
+          <svg class="ico"><use href="#i-down"></use></svg>${esc(x.new_path)}</div>` : ''}
+      </div>
+    </label>`;
+  }).join('') : `<div class="empty-sm">${
+    d.total ? '所有项目路径都在，没什么要修的 🌿' : '还没有登记任何项目'
+  }</div>`;
+
+  const pickedN = RP.picked.size;
+  $('#rpInfo').textContent = okCount
+    ? `可修复 ${okCount} 个 · 已选 ${pickedN} 个`
+    : '';
+  $('#rpApply').disabled = pickedN === 0 || RP.busy;
+}
+
+async function repairApply() {
+  if (RP.busy || !RP.picked.size) return;
+  const items = RP.data.items
+    .filter((x) => RP.picked.has(x.id))
+    .map((x) => ({ id: x.id, path: x.new_path }));
+  RP.busy = true;
+  const btn = $('#rpApply');
+  btn.disabled = true;
+  btn.textContent = '修复中…';
+  try {
+    // 成功的提示由 api() 统一弹（后端把「修好几个、跳过几个」写在 msg 里）
+    await api('/api/repair-paths', { action: 'apply', items });
+    $('#repairOverlay').hidden = true;
+    await loadState();
+    silentProbe();
+  } catch (e) {
+    toast(e.message, true);
+    RP.busy = false;
+    btn.textContent = '应用';
+    renderRepair();
+  }
 }
 
 /* ───────── 提交与推送面板 ───────── */
@@ -1230,6 +1348,37 @@ function bind() {
   });
   $$('[data-close-picker]').forEach((b) =>
     b.addEventListener('click', () => { $('#pickerOverlay').hidden = true; }));
+
+  // ── 批量修路径 ──
+  $('#repairOpen').addEventListener('click', openRepair);
+  $$('[data-close-repair]').forEach((b) =>
+    b.addEventListener('click', () => { $('#repairOverlay').hidden = true; }));
+
+  // 两个输入框改动都重算方案，但打字时别每敲一下就请求一次
+  const rpReplan = () => {
+    clearTimeout(rpTimer);
+    rpTimer = setTimeout(() => rpPlan(), 380);
+  };
+  $('#rpOld').addEventListener('input', rpReplan);
+  $('#rpNew').addEventListener('input', rpReplan);
+
+  $('#rpPick').addEventListener('click', () => {
+    openDirPicker($('#rpNew').value.trim() || $('#rpOld').value.trim(), (path) => {
+      $('#rpNew').value = path;
+      rpPlan({ newRoot: path });
+    });
+  });
+
+  // 列表是动态渲染的，用事件委托；禁用的 checkbox 不会触发 change
+  $('#rpList').addEventListener('change', (e) => {
+    const cb = e.target.closest('input[data-rp]');
+    if (!cb) return;
+    if (cb.checked) RP.picked.add(cb.dataset.rp);
+    else RP.picked.delete(cb.dataset.rp);
+    renderRepair();
+  });
+
+  $('#rpApply').addEventListener('click', repairApply);
   $('#rootHints').addEventListener('click', (e) => {
     const b = e.target.closest('[data-root]');
     if (b) $('#sRoot').value = b.dataset.root;
@@ -1354,6 +1503,7 @@ function bind() {
       $('#pickerOverlay').hidden = true;
       $('#commitOverlay').hidden = true;
       $('#relOverlay').hidden = true;
+      $('#repairOverlay').hidden = true;
     }
     if (typing) return;
     if (e.key === '/') { e.preventDefault(); $('#q').focus(); }

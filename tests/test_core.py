@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+核心函数的断言测试。
+
+    python -m unittest discover -s tests -v
+    python tests/test_core.py          # 也行
+
+为什么只测这几个函数：
+    split_remote / _parse_status_z / safe_asset_name / suggest_tag / _safe_rel
+    每一个都在真实使用中踩过坑（.git 后缀被当成仓库名、` D` 被误判成已暂存、
+    中文资产名被 GitHub 剥掉、草稿 tag 猜错、路径穿越）。它们靠「我记得」维持
+    太脆弱了 —— 这些断言就是把踩过的坑钉死，以后改代码时手一抖就能立刻发现。
+
+测试不碰真实数据：涉及清单的用例会把 STORE_FILE 换成临时目录。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import server  # noqa: E402
+
+WIN = sys.platform == "win32"
+
+
+class RemoteTest(unittest.TestCase):
+    """远程地址解析 —— 少认一种写法就会误报「远程不一致」。"""
+
+    def test_https(self):
+        self.assertEqual(server.split_remote("https://github.com/owner/repo.git"),
+                         ("github.com", "owner", "repo"))
+
+    def test_scp_style(self):
+        self.assertEqual(server.split_remote("git@github.com:owner/repo.git"),
+                         ("github.com", "owner", "repo"))
+
+    def test_ssh_with_port_does_not_eat_owner(self):
+        # 曾经的 bug：443 被当成用户名，owner 变成 443/a
+        self.assertEqual(server.split_remote("ssh://git@ssh.github.com:443/owner/repo.git"),
+                         ("github.com", "owner", "repo"))
+
+    def test_credentials_are_ignored(self):
+        self.assertEqual(server.split_remote("https://user:token@github.com/owner/repo"),
+                         ("github.com", "owner", "repo"))
+
+    def test_local_path_is_not_remote(self):
+        for bad in (r"D:\git克隆\demo", "file:///D:/x", "/home/me/repo", ""):
+            self.assertIsNone(server.split_remote(bad), bad)
+
+    def test_too_short_is_none(self):
+        self.assertIsNone(server.split_remote("https://github.com/onlyowner"))
+
+    def test_ssh_github_is_normalized_host(self):
+        self.assertEqual(server._norm_host("ssh.github.com"), "github.com")
+
+    def test_slug_equal_for_same_repo(self):
+        a = server.repo_slug("https://github.com/owner/repo.git")
+        b = server.repo_slug("git@github.com:owner/repo")
+        self.assertEqual(a, b)
+        self.assertEqual(a, "github.com/owner/repo")
+
+    def test_slug_differs_across_hosts(self):
+        self.assertNotEqual(server.repo_slug("https://github.com/a/b"),
+                            server.repo_slug("https://gitee.com/a/b"))
+
+    def test_normalize_github(self):
+        self.assertEqual(server.normalize_github("git@github.com:o/r.git"),
+                         "https://github.com/o/r")
+        self.assertEqual(server.normalize_github("https://github.com/o/r/"),
+                         "https://github.com/o/r")
+
+    def test_normalize_keeps_non_github(self):
+        # 非 GitHub 的地址原样保留，不能瞎改成 github.com
+        self.assertEqual(server.normalize_github("https://gitee.com/o/r"),
+                         "https://gitee.com/o/r")
+
+    def test_normalize_empty(self):
+        self.assertIsNone(server.normalize_github(""))
+        self.assertIsNone(server.normalize_github(None))
+
+
+class StatusTest(unittest.TestCase):
+    """`git status --porcelain -z` 解析 —— 两列状态最容易看反。"""
+
+    def test_worktree_modified_is_not_staged(self):
+        self.assertEqual(server._parse_status_z(" M a.txt\0"), [("M", "a.txt", False)])
+
+    def test_staged_modified(self):
+        self.assertEqual(server._parse_status_z("M  b.txt\0"), [("M", "b.txt", True)])
+
+    def test_deleted_in_worktree_is_not_staged(self):
+        # 这个坑踩过：` D` 被当成已暂存
+        self.assertEqual(server._parse_status_z(" D d.txt\0"), [("D", "d.txt", False)])
+
+    def test_untracked(self):
+        self.assertEqual(server._parse_status_z("?? c.txt\0"), [("?", "c.txt", False)])
+
+    def test_added_is_staged(self):
+        self.assertEqual(server._parse_status_z("A  e.txt\0"), [("A", "e.txt", True)])
+
+    def test_conflict(self):
+        self.assertEqual(server._parse_status_z("UU f.txt\0"), [("U", "f.txt", True)])
+
+    def test_rename_skips_old_path(self):
+        # 重命名后面跟着原路径，不能让它变成一条独立记录
+        got = server._parse_status_z("R  new.txt\0old.txt\0")
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1], "new.txt")
+
+    def test_chinese_path_untouched(self):
+        # -z 的意义就在这里：中文原样给出，不是八进制转义
+        self.assertEqual(server._parse_status_z(" M 中文 文件.txt\0"),
+                         [("M", "中文 文件.txt", False)])
+
+    def test_empty(self):
+        self.assertEqual(server._parse_status_z(""), [])
+
+
+class AssetNameTest(unittest.TestCase):
+    """资产名必须转成 ASCII —— GitHub 上传接口会把非 ASCII 字符直接删掉。"""
+
+    def test_pure_chinese_gets_fallback(self):
+        self.assertEqual(server.safe_asset_name("预览.png"), "asset-1.png")
+        self.assertEqual(server.safe_asset_name("预览.png", 3), "asset-3.png")
+
+    def test_dash_leading_chinese(self):
+        # "release-中文.zip" 转完主体是 "release"，不是 "release-"
+        self.assertEqual(server.safe_asset_name("release-中文.zip"), "release.zip")
+
+    def test_space_and_chinese(self):
+        self.assertEqual(server.safe_asset_name("中文 space 混合.png"), "space.png")
+
+    def test_ascii_untouched(self):
+        self.assertEqual(server.safe_asset_name("app-1.0.exe"), "app-1.0.exe")
+
+    def test_all_symbols(self):
+        self.assertEqual(server.safe_asset_name("!!!.tar.gz"), "tar.gz")
+
+    def test_result_is_ascii(self):
+        for raw in ("项目打包.zip", "v1.0 中文.exe", "预览.png"):
+            name = server.safe_asset_name(raw)
+            self.assertTrue(name.isascii(), f"{raw} → {name} 里还有非 ASCII")
+
+
+class TagTest(unittest.TestCase):
+    def test_empty(self):
+        self.assertEqual(server.suggest_tag([]), "v1.0.0")
+
+    def test_bump_patch(self):
+        self.assertEqual(server.suggest_tag(["v1.2.3"]), "v1.2.4")
+
+    def test_picks_highest(self):
+        self.assertEqual(server.suggest_tag(["v1.2.3", "v2.0.0", "beta"]), "v2.0.1")
+
+    def test_without_v_prefix(self):
+        self.assertEqual(server.suggest_tag(["1.0.0", "v1.0.9"]), "v1.0.10")
+
+
+class SafeRelTest(unittest.TestCase):
+    """这个路径最后会拼成磁盘路径去读文件，必须挡穿越。"""
+
+    def test_normal(self):
+        self.assertEqual(server._safe_rel("src/a.py"), "src/a.py")
+
+    def test_backslash_normalized(self):
+        self.assertEqual(server._safe_rel(r"src\a.py"), "src/a.py")
+
+    def test_rejects_traversal(self):
+        for bad in ("../x", "a/../../secret.txt", "..\\..\\Windows\\win.ini"):
+            self.assertIsNone(server._safe_rel(bad), bad)
+
+    def test_rejects_absolute(self):
+        for bad in ("/etc/passwd", "C:/Windows/win.ini", r"C:\Windows\win.ini"):
+            self.assertIsNone(server._safe_rel(bad), bad)
+
+    def test_rejects_empty(self):
+        for bad in ("", ".", "./"):
+            self.assertIsNone(server._safe_rel(bad), bad)
+
+
+class ErrorMapTest(unittest.TestCase):
+    def test_gh_release_not_found_does_not_say_repo_missing(self):
+        msg = server._gh_error("release not found")
+        self.assertIn("版本号", msg)
+        self.assertNotIn("仓库", msg)
+
+    def test_gh_repo_not_found(self):
+        self.assertIn("仓库", server._gh_error("HTTP 404: Not Found"))
+
+    def test_gh_not_logged_in(self):
+        self.assertIn("gh auth login", server._gh_error("HTTP 401: Bad credentials"))
+
+    def test_gh_unknown_passthrough(self):
+        self.assertEqual(server._gh_error("something weird"), "something weird")
+
+    def test_git_auth_hint(self):
+        msg = server._friendly_git_error("fatal: could not read Username for 'https://github.com'")
+        self.assertIn("凭据", msg)
+
+    def test_git_network_hint(self):
+        self.assertIn("连不上", server._friendly_git_error("fatal: unable to access: connection timed out"))
+
+    def test_git_nothing_to_commit(self):
+        self.assertIn("没有可提交", server._friendly_git_error("nothing to commit, working tree clean"))
+
+    def test_tail_joins_lines(self):
+        # toast 是单行的，多行错误要拼成一句
+        self.assertEqual(server._tail("a\n\nb\nc\n", 2), "b c")
+
+
+@unittest.skipUnless(WIN, "路径推断按 Windows 盘符语义写，只在 Windows 上有意义")
+class PathRepairTest(unittest.TestCase):
+    """批量修路径：旧根 → 新根。"""
+
+    def test_common_root_votes_for_majority(self):
+        # 跨盘时「取公共前缀」会返回空，投票才能选出项目真正待的地方
+        got = server._common_root([
+            r"D:\git克隆\proj-a", r"D:\git克隆\proj-b", r"C:\elsewhere\x",
+        ])
+        self.assertEqual(got, r"D:\git克隆")
+
+    def test_common_root_single_path_steps_up(self):
+        self.assertEqual(server._common_root([r"D:\a\b"]), r"D:\a")
+
+    def test_common_root_nested(self):
+        self.assertEqual(server._common_root([r"D:\a", r"D:\a\b\c"]), r"D:\a")
+
+    def test_rebase(self):
+        self.assertEqual(server._rebase(r"D:\git克隆\a\b", r"D:\git克隆", r"E:\code"),
+                         r"E:\code\a\b")
+
+    def test_rebase_case_insensitive(self):
+        self.assertEqual(server._rebase(r"d:\GIT克隆\a", r"D:\git克隆", r"E:\x"),
+                         r"E:\x\a")
+
+    def test_rebase_outside_root(self):
+        self.assertEqual(server._rebase(r"E:\other\a", r"D:\git克隆", r"F:\x"), "")
+
+    def test_rebase_equal_path(self):
+        self.assertEqual(server._rebase(r"D:\a", r"D:\a", r"E:\b"), r"E:\b")
+
+    def test_under(self):
+        self.assertTrue(server._under(r"D:\a\b", r"D:\a"))
+        self.assertTrue(server._under(r"D:\a", r"D:\a"))
+        self.assertFalse(server._under(r"D:\ab", r"D:\a"))       # 前缀相似但不是子目录
+        self.assertFalse(server._under(r"E:\a\b", r"D:\a"))
+
+    # ── 用临时目录跑完整流程 ──
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hubtest-"))
+        self._old_store = server._STORE
+        self._old_file = server.STORE_FILE
+        self._old_data = server.DATA_DIR
+        server.DATA_DIR = self.tmp / "data"
+        server.STORE_FILE = server.DATA_DIR / "projects.json"
+
+        self.old_root = self.tmp / "old"
+        self.new_root = self.tmp / "new"
+        (self.new_root / "proj-a").mkdir(parents=True)   # 新位置真实存在
+        (self.new_root / "proj-c").mkdir()
+
+        server._STORE = {
+            "version": 1, "scan_roots": [], "settings": {},
+            "projects": [
+                {"id": "aaaa", "name": "能修的", "path": str(self.old_root / "proj-a")},
+                {"id": "bbbb", "name": "没有的", "path": str(self.old_root / "proj-b")},
+                {"id": "cccc", "name": "原名对上", "path": str(self.tmp / "磁盘换了" / "proj-c")},
+            ],
+        }
+
+    def tearDown(self):
+        server._STORE = self._old_store
+        server.STORE_FILE = self._old_file
+        server.DATA_DIR = self._old_data
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_plan_marks_states(self):
+        plan = server.path_repair_plan(str(self.old_root), str(self.new_root))
+        by_id = {x["id"]: x for x in plan["items"]}
+        self.assertEqual(plan["missing"], 3)
+        self.assertEqual(by_id["aaaa"]["state"], "ok")
+        self.assertEqual(by_id["bbbb"]["state"], "gone")
+        # 不在旧根下，但新根里有同名文件夹 —— 靠名字对上
+        self.assertEqual(by_id["cccc"]["state"], "ok")
+        self.assertTrue(by_id["cccc"]["new_path"].endswith("proj-c"))
+
+    def test_plan_without_new_root_waits(self):
+        plan = server.path_repair_plan(str(self.old_root), "")
+        self.assertTrue(all(x["state"] == "wait" for x in plan["items"]))
+
+    def test_apply_moves_only_valid(self):
+        plan = server.path_repair_plan(str(self.old_root), str(self.new_root))
+        target = next(x for x in plan["items"] if x["id"] == "aaaa")
+        res = server.path_repair_apply([{"id": "aaaa", "path": target["new_path"]}])
+        self.assertEqual(len(res["done"]), 1)
+        rec = server.find_project("aaaa")
+        self.assertEqual(rec["path"], str(self.new_root / "proj-a"))
+        self.assertTrue(server.STORE_FILE.exists(), "改完要落盘")
+
+    def test_apply_rejects_empty_path(self):
+        # 空串在 Windows 上 normpath 成 "."，而 "." 真的存在 —— 必须挡掉
+        res = server.path_repair_apply([{"id": "aaaa", "path": ""}])
+        self.assertEqual(len(res["done"]), 0)
+        self.assertEqual(server.find_project("aaaa")["path"], str(self.old_root / "proj-a"))
+
+    def test_apply_rejects_relative_path(self):
+        res = server.path_repair_apply([{"id": "aaaa", "path": "some/relative"}])
+        self.assertEqual(len(res["done"]), 0)
+
+    def test_apply_rejects_missing_dir(self):
+        res = server.path_repair_apply([{"id": "aaaa", "path": str(self.tmp / "不存在")}])
+        self.assertEqual(len(res["done"]), 0)
+        self.assertIn("文件夹不存在", res["skipped"][0]["why"])
+
+    def test_apply_unknown_id(self):
+        res = server.path_repair_apply([{"id": "zzzz", "path": str(self.new_root)}])
+        self.assertEqual(len(res["done"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
