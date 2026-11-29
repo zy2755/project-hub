@@ -326,5 +326,108 @@ class PathRepairTest(unittest.TestCase):
         self.assertEqual(len(res["done"]), 0)
 
 
+class FindLocalCloneTest(unittest.TestCase):
+    """按链接反查本地 —— 两轮：已登记的 + 扫描根里没登记的。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ph-find-"))
+        self._old_store = server._STORE
+        self._old_dir = server.DATA_DIR
+        self._old_file = server.STORE_FILE
+        server.DATA_DIR = self.tmp
+        server.STORE_FILE = self.tmp / "projects.json"
+
+        # 磁盘上一个「克隆了但没登记」的仓库
+        self.clone = self.tmp / "root" / "loose-clone"
+        (self.clone / ".git").mkdir(parents=True)
+        (self.clone / ".git" / "config").write_text(
+            '[remote "origin"]\n\turl = git@github.com:zy2755/loose-repo.git\n',
+            encoding="utf-8")
+        self.root = self.tmp / "root"
+
+        # 另一处：已登记的项目
+        self.reg = self.tmp / "reg" / "known"
+        (self.reg / ".git").mkdir(parents=True)
+        server._STORE = {
+            "version": 1, "scan_roots": [str(self.root)], "settings": {},
+            "projects": [{
+                "id": "abc123", "name": "已登记的",
+                "path": str(self.reg),
+                "github": "https://github.com/zy2755/known-repo",
+            }],
+        }
+
+    def tearDown(self):
+        server._STORE = self._old_store
+        server.DATA_DIR = self._old_dir
+        server.STORE_FILE = self._old_file
+
+    def test_registered_hit(self):
+        r = server.find_local_clones("https://github.com/zy2755/known-repo")
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(r["hits"]), 1)
+        self.assertTrue(r["hits"][0]["registered"])
+        self.assertEqual(r["hits"][0]["id"], "abc123")
+
+    def test_unregistered_found_by_scanning(self):
+        r = server.find_local_clones("https://github.com/zy2755/loose-repo")
+        self.assertEqual(len(r["hits"]), 1)
+        h = r["hits"][0]
+        self.assertFalse(h["registered"])
+        self.assertEqual(Path(h["path"]), self.clone)
+
+    def test_registered_beats_scanning(self):
+        # 两个都命中时，登记过的必须排前面
+        server._STORE["projects"].append({
+            "id": "def456", "name": "同一个", "path": str(self.clone),
+            "github": "https://github.com/zy2755/loose-repo",
+        })
+        r = server.find_local_clones("https://github.com/zy2755/loose-repo")
+        self.assertTrue(r["hits"][0]["registered"])
+        self.assertEqual(len(r["hits"]), 1, "同一个路径不该出现两次")
+
+    def test_matched_by_git_config_when_field_empty(self):
+        # 记录里 github 字段空着，但本地 .git/config 指向这个仓库 —— 也该认出来
+        (self.reg / ".git" / "config").write_text(
+            '[remote "origin"]\n\turl = https://github.com/zy2755/known-repo.git\n',
+            encoding="utf-8")
+        server._STORE["projects"][0]["github"] = ""
+        r = server.find_local_clones("git@github.com:zy2755/known-repo.git")
+        self.assertEqual(len(r["hits"]), 1)
+        self.assertIn(".git/config", r["hits"][0]["why"])
+
+    def test_shallow_only_skips_roots(self):
+        r = server.find_local_clones("https://github.com/zy2755/loose-repo", deep=False)
+        self.assertEqual(r["hits"], [])
+        self.assertEqual(r["scanned"], 0)
+
+    def test_extra_roots(self):
+        # 扫描根之外临时指定一个目录，也能捞到
+        other = self.tmp / "other" / "deep-clone"
+        (other / ".git").mkdir(parents=True)
+        (other / ".git" / "config").write_text(
+            '[remote "origin"]\n\turl = https://github.com/zy2755/deep-repo\n',
+            encoding="utf-8")
+        r = server.find_local_clones("https://github.com/zy2755/deep-repo",
+                                     extra_roots=[str(self.tmp / "other")])
+        self.assertEqual(len(r["hits"]), 1)
+        self.assertIn(str(self.tmp / "other"), r["roots"])
+
+    def test_bad_url_rejected(self):
+        for bad in ["", "随便写点什么", r"D:\git克隆\xxx", "https://github.com/onlyowner"]:
+            r = server.find_local_clones(bad)
+            self.assertFalse(r["ok"], f"{bad!r} 不该被当成仓库地址")
+
+    def test_no_hit_is_ok(self):
+        r = server.find_local_clones("https://github.com/zy2755/nothing-here")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["hits"], [])
+
+    def test_case_insensitive(self):
+        r = server.find_local_clones("https://github.com/ZY2755/Loose-Repo")
+        self.assertEqual(r["slug"], "github.com/zy2755/loose-repo")
+        self.assertEqual(len(r["hits"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

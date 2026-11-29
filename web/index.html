@@ -83,6 +83,9 @@
           <option value="added">按添加时间</option>
         </select>
         <button class="btn" id="scanBtn"><svg class="ico"><use href="#i-scan"></use></svg>扫描导入</button>
+        <button class="btn" id="findBtn" title="粘贴一个仓库地址，看本机哪里克隆过它">
+          <svg class="ico"><use href="#i-repo"></use></svg>按链接找
+        </button>
         <button class="btn primary" id="addBtn"><svg class="ico"><use href="#i-plus"></use></svg>新增项目</button>
         <button class="icon-btn" id="refreshBtn" title="重新检查所有项目状态"><svg class="ico"><use href="#i-refresh"></use></svg></button>
       </div>
@@ -206,6 +209,36 @@
     <div class="modal-foot">
       <button class="btn" data-close-picker>取消</button>
       <button class="btn primary" id="pickConfirm">选择此文件夹</button>
+    </div>
+  </div>
+</div>
+
+<!-- ───── 按链接反查本地弹窗 ───── -->
+<div class="overlay" id="findOverlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <div class="cm-head">
+        <h2>按链接找本地仓库</h2>
+        <div class="cm-sub">粘贴一个仓库地址，看本机哪里克隆过它</div>
+      </div>
+      <button class="icon-btn" data-close-find><svg class="ico"><use href="#i-close"></use></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>仓库地址</label>
+        <div class="row">
+          <input id="frUrl" placeholder="https://github.com/用户名/仓库名（SSH 写法也行）"
+                 spellcheck="false" autocomplete="off">
+          <button class="btn primary" id="frGo">查一下</button>
+        </div>
+      </div>
+      <label class="fr-deep">
+        <input type="checkbox" id="frDeep" checked>
+        <span>连没登记过的仓库一起找</span>
+        <em id="frDeepNote"></em>
+      </label>
+      <div class="fr-hint" id="frHint"></div>
+      <div class="fr-list" id="frList"></div>
     </div>
   </div>
 </div>

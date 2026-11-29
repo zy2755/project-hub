@@ -1586,6 +1586,95 @@ def scan_for_repos(root: str, max_depth: int = 3, limit: int = 500) -> list[dict
     return found
 
 
+# ─────────────────────────── 按链接反查本地 ───────────────────────────
+#
+# 平时是「本地项目 → 看它的远程」，这里反过来：给一个仓库地址，
+# 问本机哪里有它的克隆。
+#
+# Git 没有全盘索引这种东西，只能自己去翻 .git/config 比对 origin。
+# 所以分两轮：
+#   1) 已登记的十几个项目 —— 几十毫秒，覆盖绝大多数情况
+#   2) scan_roots 扫一遍 —— 能捞到「克隆了但没登记」的漏网仓库，慢一些
+# 不扫整个磁盘是故意的：一个 D 盘扫下来动辄几十秒，还容易卡在系统目录上。
+
+
+def find_local_clones(url: str, deep: bool = True, extra_roots=None) -> dict:
+    """给一个仓库地址，反查本机哪里有它的克隆。"""
+    parts = split_remote(url)
+    if not parts:
+        return {
+            "ok": False,
+            "error": "这不像一个仓库地址。要能看出「谁/仓库名」两段，"
+                     "比如 https://github.com/zy2755/project-hub 或 git@github.com:zy2755/project-hub.git",
+            "slug": "",
+        }
+    host, owner, repo = parts
+    slug = "/".join(parts).lower()
+
+    seen: set[str] = set()
+    hits: list[dict] = []
+
+    def push(path: str, name: str = "", pid: str = "", registered: bool = False, why: str = "") -> None:
+        key = _norm_cmp(path)
+        if not path or key in seen:
+            return
+        seen.add(key)
+        hits.append({
+            "path": path,
+            "name": name or os.path.basename(path.rstrip("\\/")) or path,
+            "id": pid,
+            "registered": registered,
+            "exists": os.path.isdir(path),
+            "why": why,
+        })
+
+    # 第一轮：登记过的
+    # 不能只比 github 字段 —— 那个可能空着、填错、或者填了别名。
+    # .git/config 里的 origin 才是事实，顺手读一下成本极低（纯文本解析，不跑 git）。
+    for rec in (_STORE.get("projects") or []):
+        path = rec.get("path") or ""
+        if not path:
+            continue
+        by_field = repo_slug(rec.get("github")) == slug
+        by_config = False
+        if not by_field and os.path.isdir(path):
+            by_config = repo_slug(read_remote_from_config(path)) == slug
+        if by_field or by_config:
+            # 命中 github 字段是常态，不用再说一遍（标签上已经写了「已登记」）；
+            # 靠 .git/config 才认出来的要说，因为这说明记录里的仓库地址是空或错的
+            push(path, rec.get("name"), rec.get("id") or "", True,
+                 "" if by_field else "记录里的仓库地址没填对，靠 .git/config 认出来的")
+
+    # 第二轮：扫扫描根，捞没登记的
+    scanned = 0
+    roots: list[str] = []
+    if deep:
+        for r in list(extra_roots or []) + list(_STORE.get("scan_roots") or []):
+            if r and r not in roots and os.path.isdir(r):
+                roots.append(r)
+        for root in roots:
+            for item in scan_for_repos(root):
+                scanned += 1
+                if repo_slug(item.get("remote")) == slug:
+                    push(item["path"], item.get("name"), "", False, "磁盘上有，但没登记")
+
+    # 登记过的排前面，都好过「只是个文件夹」
+    hits.sort(key=lambda h: (not h["registered"], not h["exists"], h["path"].lower()))
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "host": host,
+        "owner": owner,
+        "repo": repo,
+        "pretty": f"{owner}/{repo}",
+        "hits": hits[:20],
+        "scanned": scanned,
+        "deep": deep,
+        "roots": roots,
+    }
+
+
 # ─────────────────────────── 批量修路径 ───────────────────────────
 #
 # 场景：`D:\git克隆` 改名了、或者换机器后盘符从 D 变成 E。
@@ -2272,6 +2361,20 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs((self.path.split("?", 1) + [""])[1])
             return self._ok(path_repair_plan(
                 (qs.get("old_root") or [""])[0], (qs.get("new_root") or [""])[0]))
+        if path == "/api/find-repo":
+            qs = parse_qs((self.path.split("?", 1) + [""])[1])
+            url = (qs.get("url") or [""])[0].strip()
+            if not url:
+                return self._fail("给个仓库地址才能查")
+            # deep=0 只翻已登记的，秒回；默认深查，连扫描根一起翻
+            deep = (qs.get("deep") or ["1"])[0] not in ("0", "false", "no")
+            extra = [x for x in (qs.get("scope") or []) if x.strip()]
+            res = find_local_clones(url, deep=deep, extra_roots=extra)
+            if not res.get("ok"):
+                return self._fail(res.get("error") or "查询失败")
+            log(f"按链接反查 {res['slug']} → 命中 {len(res['hits'])} 处"
+                f"（扫了 {res['scanned']} 个仓库）")
+            return self._ok(res)
         m = re.fullmatch(r"/api/projects/([0-9a-f]+)/git", path)
         if m:
             rec = find_project(m.group(1))

@@ -473,6 +473,125 @@ body {
 .rp-path.new { color: var(--text); }
 .rp-path.new .ico { width: 11px; height: 11px; flex: none; color: var(--accent); transform: rotate(-90deg); }
 
+/* 按链接反查弹窗 */
+/* 比默认 520 稍宽：路径是等宽字体，窄了会一直被省略号截掉 */
+#findOverlay .modal { width: min(580px, 100%); }
+.fr-deep {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: -4px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+.fr-deep input { accent-color: var(--accent); margin: 0; }
+.fr-deep input:disabled { cursor: not-allowed; }
+.fr-deep input:disabled + span { opacity: .5; }
+.fr-deep em {
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fr-hint {
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+.fr-hint:empty { display: none; }
+.fr-hint b { color: var(--text); }
+.fr-host {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.fr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: min(44vh, 380px);
+  overflow-y: auto;
+}
+.fr-list:empty { display: none; }
+.fr-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+}
+.fr-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fr-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fr-tag {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 20px;
+  background: var(--line-soft);
+  color: var(--text-3);
+}
+.fr-tag.ok { background: rgba(15, 157, 99, .12); color: var(--green); }
+.fr-tag.bad { background: rgba(221, 59, 59, .12); color: var(--red); }
+.fr-path {
+  font-size: 11.5px;
+  font-family: "Cascadia Mono", Consolas, "SF Mono", monospace;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.fr-why { font-size: 11px; color: var(--text-3); }
+.fr-acts { display: flex; gap: 6px; flex: none; }
+.fr-none {
+  text-align: center;
+  padding: 26px 16px;
+  color: var(--text-2);
+}
+.fr-none-ico {
+  width: 38px;
+  height: 38px;
+  margin: 0 auto 10px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--line-soft);
+  color: var(--text-3);
+}
+.fr-none-ico .ico { width: 19px; height: 19px; }
+.fr-none-t { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--text); }
+.fr-sub { margin: 0; font-size: 12px; line-height: 1.6; }
+.fr-none-act { display: flex; gap: 8px; justify-content: center; margin-top: 14px; }
+
+/* 从反查结果跳回卡片时，闪一下边框好定位 */
+.card.flash { animation: cardFlash 1.6s ease; }
+@keyframes cardFlash {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; }
+  15%, 55% { box-shadow: 0 0 0 3px var(--accent); }
+}
+
 /* 运行日志弹窗 */
 .log-modal { width: min(880px, 94vw); }
 .log-tools { display: flex; gap: 6px; margin-left: auto; margin-right: 10px; }

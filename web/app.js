@@ -10,6 +10,7 @@ const S = {
   filter: 'all',
   tag: '',
   q: '',
+  qSlug: '',
   sort: 'recent',
   scanItems: [],
 };
@@ -21,6 +22,28 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const icon = (id, cls = 'ico') => `<svg class="${cls}"><use href="#${id}"></use></svg>`;
+
+/**
+ * 把各种写法的仓库地址归一成 "host/owner/repo"（全小写），认不出来返回 ''。
+ * 和后端 split_remote() 保持同样的口径，否则两边判断会打架：
+ *   https://github.com/a/b.git / git@github.com:a/b / ssh://git@ssh.github.com:443/a/b
+ * 都该归一成 github.com/a/b
+ */
+function slugOf(u) {
+  if (!u) return '';
+  let s = String(u).trim();
+  s = s.replace(/^[a-z+]+:\/\//i, '');     // 去掉协议
+  s = s.replace(/^[^@/\s]+@/, '');         // 去掉 user@
+  const m = s.match(/^([^/:\s]+)(?::\d+)?[/:](.+?)\/?$/);
+  if (!m) return '';
+  const host = m[1].toLowerCase();
+  if (!host.includes('.')) return '';      // 挡住 D:\xxx 这种盘符
+  const segs = m[2].split('/').filter(Boolean);
+  if (segs.length < 2) return '';
+  let repo = segs[segs.length - 1];
+  if (repo.toLowerCase().endsWith('.git')) repo = repo.slice(0, -4);
+  return `${host}/${segs[segs.length - 2]}/${repo}`.toLowerCase();
+}
 
 /* ───────── 与后端通信 ───────── */
 
@@ -151,11 +174,21 @@ function statusRank(p) {
 function visibleList() {
   let list = S.projects.slice();
 
-  const q = S.q.trim().toLowerCase();
+  const raw = S.q.trim();
+  const q = raw.toLowerCase();
+  S.qSlug = '';
   if (q) {
-    list = list.filter((p) => [
-      p.name, p.path, p.github, p.description, p.language, (p.tags || []).join(' '),
-    ].join(' ').toLowerCase().includes(q));
+    // 粘整条仓库地址时按 slug 精确比对。
+    // 直接做文本包含会因为写法差异漏掉：ssh 写法、大小写、结尾的 .git
+    const qSlug = slugOf(raw);
+    if (qSlug) {
+      S.qSlug = qSlug;
+      list = list.filter((p) => slugOf(p.github) === qSlug);
+    } else {
+      list = list.filter((p) => [
+        p.name, p.path, p.github, p.description, p.language, (p.tags || []).join(' '),
+      ].join(' ').toLowerCase().includes(q));
+    }
   }
 
   if (S.tag) list = list.filter((p) => (p.tags || []).includes(S.tag));
@@ -318,7 +351,12 @@ function renderCards() {
     box.innerHTML = `<div class="empty">
       <div class="empty-ico">${icon('i-search')}</div>
       <h3>这里没有符合条件的项目</h3>
-      <p>${filtering && label ? `当前筛选：<b>${esc(label)}</b>（0 个）<br>` : ''}换个筛选条件，或者清空搜索框试试。</p>
+      <p>${filtering && label && !S.qSlug ? `当前筛选：<b>${esc(label)}</b>（0 个）<br>` : ''}${
+        S.qSlug
+          ? `登记过的项目里没有 <b>${esc(S.qSlug)}</b>。<br>不过磁盘上可能还有没登记的克隆。`
+          : '换个筛选条件，或者清空搜索框试试。'}</p>
+      ${S.qSlug ? `<button class="btn" data-act="find-url" style="margin:0 auto 8px">
+        ${icon('i-repo')}按这个链接找本机</button>` : ''}
       ${filtering ? `<button class="btn" data-act="clear-filter" style="margin:0 auto">
         ${icon('i-close')}清除所有筛选</button>` : ''}
     </div>`;
@@ -545,6 +583,107 @@ function renderPicker() {
 
   $('#pickConfirm').disabled = !d.path;
   $('#dirList').scrollTop = 0;
+}
+
+/* ───────── 按链接反查本地 ───────── */
+
+const FR = { busy: false, data: null };
+
+function openFind(url = '', auto = false) {
+  const roots = S.scanRoots || [];
+  $('#frDeepNote').textContent = roots.length
+    ? `翻 ${roots.map((r) => r).join('、')}`
+    : '还没有扫描根，只能翻已登记的项目';
+  $('#frDeep').disabled = !roots.length;
+  $('#frUrl').value = url;
+  $('#frHint').textContent = '';
+  $('#frList').innerHTML = '';
+  $('#findOverlay').hidden = false;
+  if (auto && url) {
+    // 从「搜索没结果」点进来时，直接开查，省一次点击
+    setTimeout(runFind, 80);
+  } else {
+    setTimeout(() => $('#frUrl').focus(), 60);
+  }
+}
+
+async function runFind() {
+  const url = $('#frUrl').value.trim();
+  if (!url) return toast('先粘一个仓库地址', true);
+  if (FR.busy) return;
+  FR.busy = true;
+  const deep = $('#frDeep').checked;
+  $('#frGo').disabled = true;
+  $('#frGo').textContent = '查找中…';
+  $('#frHint').textContent = deep ? '正在翻已登记项目和扫描根…' : '正在翻已登记项目…';
+  $('#frList').innerHTML = '';
+  try {
+    const d = await api(`/api/find-repo?url=${encodeURIComponent(url)}&deep=${deep ? 1 : 0}`);
+    FR.data = d;
+    renderFind(d);
+  } catch (e) {
+    $('#frHint').textContent = '';
+    $('#frList').innerHTML = `<div class="fr-none">${esc(e.message)}</div>`;
+  } finally {
+    FR.busy = false;
+    $('#frGo').disabled = false;
+    $('#frGo').textContent = '查一下';
+  }
+}
+
+function renderFind(d) {
+  $('#frHint').innerHTML = `要找的是 <b>${esc(d.pretty)}</b> <span class="fr-host">${esc(d.host)}</span>`;
+
+  if (!d.hits.length) {
+    const scope = d.deep
+      ? `已登记的项目${d.roots.length ? ` + ${d.roots.length} 个扫描根（翻到 ${d.scanned} 个仓库）` : ''}`
+      : '已登记的项目';
+    $('#frList').innerHTML = `<div class="fr-none">
+      <div class="fr-none-ico">${icon('i-repo')}</div>
+      <p class="fr-none-t">本机没找到这个仓库</p>
+      <p class="fr-sub">只在${esc(scope)}里翻过，别的地方可能还放着。</p>
+      <div class="fr-none-act">
+        ${d.deep ? '' : '<button class="btn sm" data-fr="deep">连扫描根再找一遍</button>'}
+        <button class="btn sm" data-fr="add">手动登记一个已有文件夹</button>
+      </div>
+    </div>`;
+    return;
+  }
+
+  $('#frList').innerHTML = d.hits.map((h) => `
+    <div class="fr-item">
+      <div class="fr-main">
+        <div class="fr-name">
+          ${esc(h.name)}
+          ${h.registered
+            ? '<span class="fr-tag ok">已登记</span>'
+            : '<span class="fr-tag">没登记</span>'}
+          ${h.exists ? '' : '<span class="fr-tag bad">文件夹不在了</span>'}
+        </div>
+        <div class="fr-path" title="${esc(h.path)}">${esc(h.path)}</div>
+        ${h.why ? `<div class="fr-why">${esc(h.why)}</div>` : ''}
+      </div>
+      <div class="fr-acts">
+        ${h.registered && h.exists
+          ? `<button class="btn sm" data-fr="goto" data-id="${esc(h.id)}">看卡片</button>
+             <button class="btn sm" data-fr="folder" data-id="${esc(h.id)}">打开</button>`
+          : `<button class="btn sm" data-fr="reg" data-path="${esc(h.path)}">登记它</button>`}
+      </div>
+    </div>`).join('');
+}
+
+function gotoCard(id) {
+  $('#findOverlay').hidden = true;
+  S.q = ''; $('#q').value = '';
+  S.filter = 'all'; S.tag = '';
+  render();
+  setTimeout(() => {
+    const card = document.querySelector(`.card[data-id="${id}"]`);
+    if (!card) return;
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.add('flash');
+    setTimeout(() => card.classList.remove('flash'), 1600);
+  }, 90);
 }
 
 /* ───────── 批量修路径 ───────── */
@@ -1271,6 +1410,8 @@ function bind() {
     const scanTop = e.target.closest('[data-act="scan-top"]');
     if (scanTop) return openScan();
 
+    if (e.target.closest('[data-act="find-url"]')) return openFind(S.q, true);
+
     if (e.target.closest('[data-act="clear-filter"]')) {
       S.q = '';
       $('#q').value = '';
@@ -1299,7 +1440,44 @@ function bind() {
   // 顶栏
   $('#addBtn').addEventListener('click', () => openForm(null));
   $('#scanBtn').addEventListener('click', openScan);
+  $('#findBtn').addEventListener('click', () => openFind());
   $('#refreshBtn').addEventListener('click', silentProbe);
+
+  // 按链接反查弹窗
+  $('#frGo').addEventListener('click', runFind);
+  $('#frUrl').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); runFind(); }
+  });
+  $$('[data-close-find]').forEach((b) =>
+    b.addEventListener('click', () => { $('#findOverlay').hidden = true; }));
+  $('#frList').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-fr]');
+    if (!b) return;
+    const act = b.dataset.fr;
+    if (act === 'goto') return gotoCard(b.dataset.id);
+    if (act === 'folder') {
+      $('#findOverlay').hidden = true;
+      return doOpen(b.dataset.id, 'folder');
+    }
+    if (act === 'deep') {
+      $('#frDeep').checked = true;
+      return runFind();
+    }
+    if (act === 'add') {
+      $('#findOverlay').hidden = true;
+      return openForm(null);
+    }
+    if (act === 'reg') {
+      $('#findOverlay').hidden = true;
+      const path = b.dataset.path;
+      const d = FR.data || {};
+      openForm({
+        path,
+        name: path.split(/[\\/]/).filter(Boolean).pop() || '',
+        github: d.host ? `https://${d.host}/${d.owner}/${d.repo}` : '',
+      });
+    }
+  });
 
   // 表单
   $('#projForm').addEventListener('submit', submitForm);
@@ -1504,6 +1682,7 @@ function bind() {
       $('#commitOverlay').hidden = true;
       $('#relOverlay').hidden = true;
       $('#repairOverlay').hidden = true;
+      $('#findOverlay').hidden = true;
     }
     if (typing) return;
     if (e.key === '/') { e.preventDefault(); $('#q').focus(); }
