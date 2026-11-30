@@ -128,6 +128,21 @@ async function silentProbe() {
   }
 }
 
+// 只实时探测一个项目，然后把它的状态合并进列表里重绘。
+// 打开弹窗时用，让卡片的 ahead/behind 跟上最新的 git 状态。
+async function probeOne(id) {
+  try {
+    const st = await api(`/api/projects/${id}/probe`);
+    const p = S.projects.find((x) => x.id === id);
+    if (p) {
+      p.status = st;
+      render();
+    }
+  } catch {
+    // 探测失败就保持原样，不打扰用户
+  }
+}
+
 /* ───────── 筛选与排序 ───────── */
 
 const NAVS = [
@@ -841,6 +856,9 @@ async function openCommit(p) {
     CM.picked = new Set((d.files || []).map((f) => f.path));
     renderCommit();
     setTimeout(() => $('#cmMsg').focus(), 80);
+    // 顺手实时探测这个项目，把卡片的 ahead/behind 刷新到最新，
+    // 免得点「推送」打开弹窗后，卡片还停在旧的「待推送 N」。
+    probeOne(p.id);
   } catch (e) {
     $('#cmFiles').innerHTML = `<div class="cm-empty">${esc(e.message)}</div>`;
   }
@@ -909,8 +927,11 @@ function renderFiles(d) {
 
   if (!files.length) {
     $('#cmFilesHead').innerHTML = '';
+    // 分开说清楚：下面这行指「没有还没提交的文件改动」，
+    // 如果上面有「↑ 待推送 N」，那是「已提交但还没推到 GitHub」，两码事。
+    const aheadNote = d.ahead > 0 ? `<br>另有 <b>${d.ahead}</b> 个提交待推送（点右上「推送」）` : '';
     box.innerHTML = `<div class="cm-empty">${icon('i-check')}
-      <div>工作区是干净的<br>没有待提交的改动</div></div>`;
+      <div>工作区是干净的<br>没有未提交的改动${aheadNote}</div></div>`;
     return;
   }
 
@@ -1069,7 +1090,9 @@ async function runSync(action) {
     CM.picked = wasAll
       ? new Set(next.map((f) => f.path))
       : new Set([...CM.picked].filter((p) => next.some((f) => f.path === p)));
-    await loadState();
+    // 推/拉成功会改变 ahead/behind，得重新探测才会让卡片上的「待推送 N」归零；
+    // 只 loadState() 读的是旧缓存，会出现「推完了还显示待推送」。
+    await silentProbe();
   } catch (e) {
     toast(e.message, true);
   } finally {
