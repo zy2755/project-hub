@@ -13,6 +13,7 @@ const S = {
   qSlug: '',
   sort: 'recent',
   scanItems: [],
+  vis: {},          // slug -> { private: bool }，GitHub 上的公开/私有，查不到就没有键
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -120,11 +121,31 @@ async function silentProbe() {
     S.projects = data.projects || [];
     S.stats = data.stats || S.stats;
     render();
+    loadVisibility();           // 顺手刷一下公开/私有，内部自带节流
   } catch (e) {
     toast(e.message, true);
   } finally {
     probing = false;
     btn.classList.remove('spin');
+  }
+}
+
+/**
+ * 拉一次「哪些库是公开的、哪些是私有的」。
+ *
+ * 这个信息只能问 GitHub，所以它是异步的、可能失败的 —— 失败就当作没有标记，
+ * 绝不因此弹错误。卡片少一个小标签无所谓，为它打断人干活才叫糟糕。
+ */
+let _visAt = 0;
+async function loadVisibility(force = false) {
+  if (!force && Date.now() - _visAt < 60000) return;
+  _visAt = Date.now();
+  try {
+    const d = await api('/api/visibility' + (force ? '?force=1' : ''));
+    S.vis = d.map || {};
+    render();
+  } catch (e) {
+    _visAt = 0;                 // 失败了别把节流计上，下次还能再试
   }
 }
 
@@ -297,11 +318,19 @@ function badgesFor(p) {
         `登记的是 ${p.github || '（空）'}\n实际 remote 是 ${st.remote || '（未设置）'}`]);
     }
   }
+  // 公开/私有：只有问过 GitHub 才会有，查不到就干脆不标（宁缺勿错）
+  const vis = S.vis[slugOf(p.github)];
+  if (p.github && vis) {
+    out.push(vis.private
+      ? ['lock', '私有', 'GitHub 上这个仓库是私有的，只有被授权的人能看到代码', 'i-lock']
+      : ['pub', '公开', 'GitHub 上这个仓库是公开的，任何人都能看到代码', 'i-globe']);
+  }
   if (st && st.is_git && st.branch && st.branch !== 'HEAD') out.push(['', st.branch]);
   if (p.language) out.push(['tag', p.language]);
   (p.tags || []).slice(0, 3).forEach((t) => out.push(['tag', t]));
-  return out.map(([cls, txt, tip]) =>
-    `<span class="badge ${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(txt)}</span>`).join('');
+  return out.map(([cls, txt, tip, ico]) =>
+    `<span class="badge ${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${
+      ico ? icon(ico) : ''}${esc(txt)}</span>`).join('');
 }
 
 function cardHtml(p) {
@@ -461,6 +490,7 @@ async function submitForm(ev) {
     $('#formOverlay').hidden = true;
     await loadState();
     silentProbe();
+    loadVisibility(true);        // 刚填的仓库地址可能是新的，强制重查一次公开/私有
   } catch (e) {
     toast(e.message, true);
   }
@@ -848,6 +878,7 @@ async function openCommit(p) {
   $('#cmFiles').innerHTML = '<div class="cm-empty">正在读取改动…</div>';
   $('#cmInfo').textContent = '';
   $('#commitOverlay').hidden = false;
+  loadVisibility();              // 让弹窗里的公开/私有标记也别缺席（自带节流）
 
   try {
     const d = await api(`/api/projects/${p.id}/git`);
@@ -910,6 +941,14 @@ function renderSync(d) {
   if (d.ahead > 0) out.push(`<span class="badge info">↑ 待推送 ${d.ahead}</span>`);
   if (d.behind > 0) out.push(`<span class="badge info">↓ 待拉取 ${d.behind}</span>`);
   if (!d.upstream && !d.detached) out.push('<span class="badge">还没有上游</span>');
+
+  // 公开/私有跟分支状态并排放，点开弹窗就能确认「这库别人看不看得见」
+  const v = S.vis[slugOf(d.remote)];
+  if (v) {
+    out.push(v.private
+      ? `<span class="badge lock" title="私有仓库：只有被授权的人能看到">${icon('i-lock')}私有</span>`
+      : `<span class="badge pub" title="公开仓库：任何人都能看到代码">${icon('i-globe')}公开</span>`);
+  }
 
   // 仓库不属于当前登录的账号：先提一句，别等点了推送才发现没权限。
   // 真正的权限查询放在推送那一刻（那时才值得为它打一次 API）。
@@ -1886,6 +1925,7 @@ async function boot() {
     await loadState();
     // 首屏先出卡片，状态在后台补 —— 这样即使有几十个仓库也不会白屏等
     if (S.projects.some((p) => !p.status)) silentProbe();
+    loadVisibility();            // 公开/私有要联网问，晚一点到也无所谓
   } catch (e) {
     $('#content').innerHTML = `<div class="empty">
       <div class="empty-ico">${icon('i-close')}</div>

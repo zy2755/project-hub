@@ -774,6 +774,11 @@ body {
 .badge.info   { background: rgba(47, 111, 237, .1); color: var(--blue); }
 .badge.tag    { background: var(--line-soft); color: var(--text-2); font-weight: 500; }
 
+/* 公开/私有：私有给一档更醒目的颜色 —— 它提醒的是「这库别人看不见，别推错东西」 */
+.badge.lock   { background: var(--accent-bg); color: var(--accent); }
+.badge.pub    { background: var(--line-soft); color: var(--text-3); font-weight: 500; }
+.badge .ico   { width: 11px; height: 11px; }
+
 .commit {
   font-size: 11.8px;
   color: var(--text-3);

@@ -1119,6 +1119,89 @@ def check_write_access(slug: str) -> dict:
     return res
 
 
+# ──────────────────── 仓库可见性（公开 / 私有） ────────────────────
+#
+# 私有不体现在 remote 地址里：git@github.com:a/b.git 和公开库长得一模一样，
+# 本地无论怎么读配置都分不出来，只能问 GitHub。
+# 所以单独走一条批量查询，不塞进 probe —— 那个是纯本地扫描，一次几十个仓库
+# 也只需要几十毫秒，掺进网络请求会把首屏拖垮。
+
+_VIS_CACHE: dict[str, tuple[float, dict]] = {}
+_VIS_TTL = 600            # 公开/私有极少变，十分钟缓存足够，也免得每次刷新都打 API
+
+
+def _github_parts(url: str) -> tuple[str, str, str] | None:
+    """从各种写法的地址里拆 (host, owner, repo)；只认 github.com，其余返回 None。"""
+    parts = split_remote(url)
+    if not parts:
+        return None
+    host, owner, repo = parts
+    if host != "github.com" and not host.endswith(".github.com"):
+        return None               # Gitee / 自建 GitLab 不归 gh 管
+    for seg in (owner, repo):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", seg or ""):
+            return None           # 挡住奇怪字符，别让它们直接拼进 GraphQL 语句
+    return host, owner, repo
+
+
+def repo_visibility(urls: list[str], force: bool = False) -> dict:
+    """
+    批量问 GitHub：这些仓库是公开还是私有。
+
+    返回 {"github.com/owner/repo": {"private": bool}}（key 全小写）。
+    查不出来的一律不出现在结果里 —— 界面上就是不显示标记。
+    宁可少标一个，也不能把私有库标成公开（反过来更吓人）。
+    """
+    want: dict[str, str] = {}         # 归一化 slug -> "owner/repo"
+    for url in urls:
+        parts = _github_parts(url)
+        if not parts:
+            continue
+        host, owner, repo = parts
+        want[f"{host}/{owner}/{repo}".lower()] = f"{owner}/{repo}"
+
+    out: dict[str, dict] = {}
+    now = time.time()
+    pending: list[str] = []
+    for key in want:
+        hit = _VIS_CACHE.get(key)
+        if hit and not force and now - hit[0] < _VIS_TTL:
+            if hit[1]:
+                out[key] = hit[1]
+        else:
+            pending.append(key)
+
+    if not pending or not _gh_bin():
+        return out
+
+    # 一条 GraphQL 把所有仓库一次问完：19 个库一个网络往返，
+    # 比每个库发一次 REST 快一个数量级，也不会把 API 配额吃得难看。
+    for i in range(0, len(pending), 40):
+        batch = pending[i:i + 40]
+        fields = []
+        for idx, key in enumerate(batch):
+            owner, repo = want[key].split("/", 1)
+            fields.append(
+                f'r{idx}: repository(owner: "{owner}", name: "{repo}") {{ isPrivate }}')
+        code, stdout, _err = _gh_run(
+            "", "api", "graphql", "-f", f"query={{ {' '.join(fields)} }}", timeout=15)
+        if code != 0:
+            continue
+        try:
+            data = (json.loads(stdout or "{}") or {}).get("data") or {}
+        except ValueError:
+            continue
+        for idx, key in enumerate(batch):
+            node = data.get(f"r{idx}")
+            # null = 仓库不存在，或者当前账号看不到（私有库没被授权）
+            val = ({"private": bool(node.get("isPrivate"))}
+                   if isinstance(node, dict) and node.get("isPrivate") is not None else {})
+            _VIS_CACHE[key] = (now, val)
+            if val:
+                out[key] = val
+    return out
+
+
 # ─────────────────────────── 环境自检 ───────────────────────────
 #
 # 换一台新机器，这三件事没一样是「装好软件就自动有」的：
@@ -2481,6 +2564,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/env":
             force = "force=1" in (self.path.split("?", 1) + [""])[1]
             return self._ok(env_check(force=force))
+        if path == "/api/visibility":
+            force = "force=1" in (self.path.split("?", 1) + [""])[1]
+            with _LOCK:
+                urls = [p.get("github") or "" for p in _STORE["projects"]]
+            return self._ok({"map": repo_visibility(urls, force=force)})
         if path == "/api/log":
             qs = (self.path.split("?", 1) + [""])[1]
             m = re.search(r"lines=(\d+)", qs)

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -520,6 +521,86 @@ class WriteAccessTest(unittest.TestCase):
         r = server.check_write_access("private/repo")
         self.assertTrue(r["block"])
         self.assertIn("没有访问权限", r["error"])
+
+
+class TestRepoVisibility(unittest.TestCase):
+    """
+    公开/私有标记。
+
+    这块只有一个绝对不能错的点：**不能把私有标成公开**（反过来也别）。
+    所以查不到时一律不标 —— 少一个标签没人吃亏，标错了可能有人把还没打算
+    公开的代码当众推出去。下面几条就是钉这个。
+    """
+
+    def setUp(self):
+        self._bin, self._run = server._gh_bin, server._gh_run
+        self._vis = dict(server._VIS_CACHE)
+        server._VIS_CACHE.clear()
+        server._gh_bin = lambda: "gh"
+
+    def tearDown(self):
+        server._gh_bin, server._gh_run = self._bin, self._run
+        server._VIS_CACHE.clear()
+        server._VIS_CACHE.update(self._vis)
+
+    def test_parses_graphql(self):
+        """一条 GraphQL 查多个仓库，私有/公开各归各位；null 表示查不到。"""
+        server._gh_run = lambda *a, **k: (0, json.dumps({"data": {
+            "r0": {"isPrivate": True}, "r1": {"isPrivate": False}, "r2": None}}), "")
+        r = server.repo_visibility([
+            "https://github.com/Acme/Secret.git",
+            "git@github.com:acme/open.git",
+            "https://github.com/acme/gone",
+        ])
+        self.assertIs(r["github.com/acme/secret"]["private"], True)
+        self.assertIs(r["github.com/acme/open"]["private"], False)
+        self.assertNotIn("github.com/acme/gone", r)
+
+    def test_skips_non_github(self):
+        """Gitee / 本地路径不归 gh 管，不该为它们发一次请求。"""
+        calls = []
+
+        def fake(*a, **k):
+            calls.append(a)
+            return 0, "{}", ""
+
+        server._gh_run = fake
+        r = server.repo_visibility(["https://gitee.com/a/b.git", "D:/local/repo"])
+        self.assertEqual(r, {})
+        self.assertEqual(calls, [])
+
+    def test_cache_hit_skips_api(self):
+        """十分钟内重复问同一个库，第二次不该再打 API。"""
+        server._gh_run = lambda *a, **k: (
+            0, json.dumps({"data": {"r0": {"isPrivate": False}}}), "")
+        server.repo_visibility(["https://github.com/a/b"])
+
+        def boom(*a, **k):
+            raise AssertionError("缓存命中却还是打了 API")
+
+        server._gh_run = boom
+        r = server.repo_visibility(["https://github.com/a/b"])
+        self.assertIs(r["github.com/a/b"]["private"], False)
+
+    def test_force_bypasses_cache(self):
+        """刚改完仓库归属要能立刻看到变化，force 得真的绕过缓存。"""
+        server._gh_run = lambda *a, **k: (
+            0, json.dumps({"data": {"r0": {"isPrivate": True}}}), "")
+        server.repo_visibility(["https://github.com/a/b"])
+        server._gh_run = lambda *a, **k: (
+            0, json.dumps({"data": {"r0": {"isPrivate": False}}}), "")
+        r = server.repo_visibility(["https://github.com/a/b"], force=True)
+        self.assertIs(r["github.com/a/b"]["private"], False)
+
+    def test_bad_response_is_silent(self):
+        """API 抽风返回乱七八糟的内容：不崩、不标错。"""
+        server._gh_run = lambda *a, **k: (0, "not json at all", "")
+        self.assertEqual(server.repo_visibility(["https://github.com/a/b"]), {})
+
+    def test_gh_failure_is_silent(self):
+        """没登录 / 没网：什么都不标，别让卡片弹错误。"""
+        server._gh_run = lambda *a, **k: (1, "", "gh: auth required")
+        self.assertEqual(server.repo_visibility(["https://github.com/a/b"]), {})
 
 
 if __name__ == "__main__":
