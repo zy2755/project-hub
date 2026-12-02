@@ -429,5 +429,98 @@ class FindLocalCloneTest(unittest.TestCase):
         self.assertEqual(len(r["hits"]), 1)
 
 
+class WriteAccessTest(unittest.TestCase):
+    """
+    多账号预检：宁可放过，不可错拦。
+
+    这里钉死的是一条原则 —— **查不出权限时必须放行**。预检是提前提醒，
+    不是给正常推送砌墙；要是因为没网就把人挡在门外，那比 403 还烦。
+    """
+
+    def setUp(self):
+        self._acc, self._bin = server._gh_account, server._gh_bin
+        self._run = server._gh_run
+        server._PERM_CACHE.clear()
+
+    def tearDown(self):
+        server._gh_account, server._gh_bin = self._acc, self._bin
+        server._gh_run = self._run
+        server._PERM_CACHE.clear()
+
+    def test_empty_slug_passes(self):
+        r = server.check_write_access("")
+        self.assertFalse(r["block"])
+        self.assertFalse(r["known"])
+
+    def test_own_repo_short_circuits(self):
+        """自己名下的仓库直接放行，连 API 都不该打（这里根本没网，也得 True）。"""
+        server._gh_account = lambda: "zy2755"
+        server._gh_bin = lambda: ""          # 就算找不到 gh，也不该影响自己仓库
+        r = server.check_write_access("zy2755/anything")
+        self.assertFalse(r["block"])
+        self.assertTrue(r["known"])
+
+    def test_owner_case_insensitive(self):
+        server._gh_account = lambda: "Zy2755"
+        server._gh_bin = lambda: ""
+        r = server.check_write_access("zy2755/whatever")
+        self.assertFalse(r["block"])
+        self.assertTrue(r["known"])
+
+    def test_no_gh_passes(self):
+        """没装 gh 就查不了权限 —— 放行，让 git push 自己去报错。"""
+        server._gh_account = lambda: "someoneelse"
+        server._gh_bin = lambda: ""
+        r = server.check_write_access("other/repo")
+        self.assertFalse(r["block"])
+        self.assertFalse(r["known"])
+
+    def test_unknown_login_passes(self):
+        """读不出当前账号时也不能拦。"""
+        server._gh_account = lambda: ""
+        server._gh_bin = lambda: ""
+        r = server.check_write_access("other/repo")
+        self.assertFalse(r["block"])
+
+    def test_network_error_passes(self):
+        """API 抽风（不是 404）时放行，别把网络问题当成没权限。"""
+        server._gh_account = lambda: "someoneelse"
+        server._gh_bin = lambda: "gh"
+        server._gh_run = lambda *a, **k: (1, "", "dial tcp: lookup api.github.com: no such host")
+        r = server.check_write_access("other/repo")
+        self.assertFalse(r["block"])
+        self.assertFalse(r["known"])
+
+    def test_readonly_blocks(self):
+        """明确读到 push=false 才拦，并且把归属说清楚。"""
+        server._gh_account = lambda: "someoneelse"
+        server._gh_bin = lambda: "gh"
+        # owner 必须是「别人的」才走得到 API —— 跟自己同名会被短路放行
+        server._gh_run = lambda *a, **k: (0, "false\tacme", "")
+        r = server.check_write_access("acme/repo")
+        self.assertTrue(r["block"])
+        self.assertTrue(r["known"])
+        self.assertIn("只读权限", r["error"])
+        self.assertIn("acme", r["error"])
+
+    def test_writable_passes(self):
+        server._gh_account = lambda: "someoneelse"
+        server._gh_bin = lambda: "gh"
+        server._gh_run = lambda *a, **k: (0, "true\tacme", "")
+        r = server.check_write_access("acme/repo")
+        self.assertFalse(r["block"])
+        self.assertTrue(r["known"])
+        self.assertEqual(r["owner"], "acme")
+
+    def test_notfound_blocks(self):
+        """404 要说清楚是「找不到」还是「没被授权」，这两种用户都得知道。"""
+        server._gh_account = lambda: "someoneelse"
+        server._gh_bin = lambda: "gh"
+        server._gh_run = lambda *a, **k: (1, "", "gh: Not Found (HTTP 404)")
+        r = server.check_write_access("private/repo")
+        self.assertTrue(r["block"])
+        self.assertIn("没有访问权限", r["error"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

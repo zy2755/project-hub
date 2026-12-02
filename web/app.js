@@ -891,9 +891,13 @@ function renderCommit() {
 
   const n = CM.picked.size;
   $('#cmHint').textContent = n ? `将提交 ${n} 个文件` : '';
-  // 没配用户名的话提交必定失败，提前说清楚，别让人写完一大段话才看到报错
-  const noId = !d.identity || !d.identity.name;
-  $('#cmInfo').textContent = noId ? '没配置 Git 用户名，提交会失败' : '';
+  // 没配用户名的话提交必定失败，提前说清楚，别让人写完一大段话才看到报错；
+  // 非本账号的仓库也在这里带一句，配合上面那个 ⚠ 标签
+  const acc = d.access || {};
+  const tips = [];
+  if (!d.identity || !d.identity.name) tips.push('没配置 Git 用户名，提交会失败');
+  if (acc.foreign) tips.push(`登录的是 ${acc.login}，仓库属于 ${acc.owner}`);
+  $('#cmInfo').textContent = tips.join(' · ');
   setCommitButtons(n > 0 && !CM.busy);
 }
 
@@ -906,6 +910,13 @@ function renderSync(d) {
   if (d.ahead > 0) out.push(`<span class="badge info">↑ 待推送 ${d.ahead}</span>`);
   if (d.behind > 0) out.push(`<span class="badge info">↓ 待拉取 ${d.behind}</span>`);
   if (!d.upstream && !d.detached) out.push('<span class="badge">还没有上游</span>');
+
+  // 仓库不属于当前登录的账号：先提一句，别等点了推送才发现没权限。
+  // 真正的权限查询放在推送那一刻（那时才值得为它打一次 API）。
+  const acc = d.access || {};
+  if (acc.foreign) {
+    out.push(`<span class="badge warn" title="当前登录 ${esc(acc.login)}，这个仓库属于 ${esc(acc.owner)}。若没有写权限，推送和发布会在这里被提前拦下。">⚠ 非本账号仓库</span>`);
+  }
 
   // 没上游时也允许推 —— 那正是「首次推送，顺便建立跟踪」
   const canPull = d.has_upstream && !d.detached && !busy;
@@ -1843,10 +1854,31 @@ function initTheme() {
   applyTheme(forced === 'dark' || forced === 'light' ? forced : (saved || sys));
 }
 
+// 页面可能一开就是好几天：后台的静态文件早换过几轮了，而这一页还在跑老 JS。
+// 表现特别迷惑 —— 「明明改了却还是老样子」，甚至弹出一句代码里早就删掉的提示。
+// 每 60 秒对一次版本号，对不上就提醒刷新；只提示，不自动刷，免得打断正在写的东西。
+let WEB_VER = '';
+async function checkStale() {
+  let v = '';
+  try {
+    const res = await fetch('/api/ping', { cache: 'no-store' });
+    const j = await res.json();
+    v = (j && j.data && j.data.web_version) || '';
+  } catch {
+    return;                    // 服务正好在重启，这种时候不值得再吓用户一跳
+  }
+  if (!v) return;
+  if (!WEB_VER) { WEB_VER = v; return; }   // 第一次只记下基准
+  if (v !== WEB_VER) $('#staleBar').hidden = false;
+}
+
 async function boot() {
   initTheme();
   bind();
   checkEnv();                 // 不 await：环境自检慢一点也不该拖住首屏
+  $('#staleReload')?.addEventListener('click', () => location.reload());
+  checkStale();               // 记下打开时那一版
+  setInterval(checkStale, 60000);
   // 支持 ?filter=dirty 直达某个筛选（跟 ?theme= 一样，方便收藏和截图）
   const want = new URLSearchParams(location.search).get('filter');
   if (want && NAVS.some((n) => n.id === want)) S.filter = want;

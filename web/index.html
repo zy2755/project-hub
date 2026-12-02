@@ -100,6 +100,14 @@
     </div>
     <!-- 环境自检：缺 git / gh 或没登录时才出现，平时不占位置 -->
     <div class="envbar" id="envBar" hidden></div>
+    <!-- 后台静态文件换过了，但这一页还是旧 JS：提醒刷新，别让人对着旧界面猜 -->
+    <div class="envbar" id="staleBar" hidden>
+      <div class="env-in"><div class="env-row">
+        <svg class="ico"><use href="#i-alert"></use></svg>
+        <span>页面还是旧版本，后台已经更新了，刷新一下才能用上新改动。</span>
+        <button class="btn sm" id="staleReload">立即刷新</button>
+      </div></div>
+    </div>
     <div class="content" id="content"></div>
   </main>
 </div>

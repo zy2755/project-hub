@@ -647,6 +647,9 @@ def git_detail(record: dict) -> dict:
         "stat": {"files": 0, "add": 0, "del": 0},
         "recent": [],
         "identity": {"name": "", "email": ""},
+        # 多账号提示：只用本地信息（谁的仓库 / 我登录的是谁），不打网络。
+        # foreign=True 时前端给一句提醒，真正拦不拦是推送那一刻才查的。
+        "access": {"login": "", "owner": "", "foreign": False},
         "error": None,
     }
 
@@ -672,6 +675,17 @@ def git_detail(record: dict) -> dict:
 
     info["remote"] = _git(path, "config", "--get", "remote.origin.url", timeout=6) \
         or read_remote_from_config(path)
+
+    # 仓库归谁、我登录的是谁 —— 全是本地信息，打开弹窗不会为它多等一秒
+    _parts = split_remote(info["remote"])
+    if _parts and (_parts[0] == "github.com" or _parts[0].endswith(".github.com")):
+        _login = _gh_account()
+        _owner = _parts[1]
+        info["access"] = {
+            "login": _login,
+            "owner": _owner,
+            "foreign": bool(_login) and _login.lower() != _owner.lower(),
+        }
 
     info["identity"] = {
         "name": _git(path, "config", "user.name", timeout=6) or "",
@@ -865,6 +879,13 @@ def git_push(record: dict) -> dict:
     if not path or not os.path.isdir(path):
         return {"ok": False, "error": "本地路径不存在"}
 
+    # 多账号预检：仓库属于别人、而当前 gh 账号没有写权限时，提前说清楚，
+    # 好过推到一半蹦出一个 403 让人猜。查不到权限时这里会放行。
+    access = check_write_access(_slug_of_repo(path))
+    if access["block"]:
+        log(f"推送被拦下 {os.path.basename(path)}：{access['error']}", logging.WARNING)
+        return {"ok": False, "error": access["error"]}
+
     branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD", timeout=8) or ""
     if not branch:
         return {"ok": False, "error": "读不到当前分支"}
@@ -1008,6 +1029,94 @@ def _gh_error(text: str) -> str:
         return "资产文件超过 GitHub 单文件 2GB 上限"
     body = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     return (body[-1] if body else "")[:220] or "发布失败，原因未知"
+
+
+# ───────────────────── 多账号：推送 / 发布前的权限预检 ─────────────────────
+#
+# 凭据助手是按**主机**配的（credential.https://github.com.helper），所以不管你推
+# 哪个仓库，用的都是 gh 当前登录那个账号的 token。仓库属于别的账号时，结果只有两种：
+# 推到一半报 403，或者「推上去了但作者身份是错的」——后者连报错都没有，最坑。
+# 与其让人对着 403 猜，不如动手之前先问一句 GitHub：这个仓我到底能不能写。
+
+_PERM_CACHE: dict[str, tuple[float, dict]] = {}
+_PERM_TTL = 300          # 权限不会在五分钟内变来变去，缓存省掉重复的 API 往返
+
+
+def _slug_of_repo(path: str) -> str:
+    """从仓库自己的 origin 推出 `owner/repo`；不是 GitHub 的返回空串。"""
+    url = (_git(path, "config", "--get", "remote.origin.url", timeout=6)
+           or read_remote_from_config(path))
+    parts = split_remote(url)
+    if not parts:
+        return ""
+    host, owner, repo = parts
+    if host != "github.com" and not host.endswith(".github.com"):
+        return ""                     # Gitee / 自建 GitLab，gh 管不着，别拦
+    return f"{owner}/{repo}"
+
+
+def check_write_access(slug: str) -> dict:
+    """
+    问 GitHub：当前登录的账号对 slug 有没有写权限。
+
+    返回 {"block": bool, "known": bool, "error": str, "login": str, "owner": str}
+
+    三条原则：
+      · 查不出来（没网 / 没 gh / API 抽风）绝不拦 —— 预检是为了「提前说清楚」，
+        不是给正常操作多砌一道墙。真有问题让 git push 自己报错，别误伤。
+      · 自己名下的仓库直接放行，连 API 都不打（19 个里 18 个都是这种，零开销）。
+      · 只有明确读到「没有写权限」才拦。
+    """
+    blank = {"block": False, "known": False, "error": "", "login": "", "owner": ""}
+    if not slug or "/" not in slug:
+        return blank
+
+    owner = slug.split("/")[0]
+    login = _gh_account()
+
+    # 自己名下的仓库，闭着眼睛也能写，别浪费一次 API 往返
+    if login and owner.lower() == login.lower():
+        return {"block": False, "known": True, "error": "", "login": login, "owner": owner}
+
+    now = time.time()
+    hit = _PERM_CACHE.get(slug)
+    if hit and now - hit[0] < _PERM_TTL:
+        return hit[1]
+
+    if not _gh_bin():
+        return blank
+
+    # 一次请求同时拿「能不能写」和「仓库真正归谁」。
+    # 超时给 8 秒而不是 15：这一步挡在推送动作前面，等太久比失败还难受。
+    code, out, err = _gh_run(
+        "", "api", f"repos/{slug}",
+        "--jq", "[.permissions.push, .owner.login] | @tsv", timeout=8)
+    if code != 0:
+        low = (err or "").lower()
+        # 404 = 私有仓库没被授权，或者地址压根不对。这种要说清楚；
+        # 网络类错误一律放行，别因为连不上网就把人拦在门外。
+        if "http 404" in low or "not found" in low:
+            return {
+                "block": True, "known": True, "login": login, "owner": owner,
+                "error": f"GitHub 上找不到 {slug}，或者当前账号 {login} 没有访问权限。"
+                         f"如果是私有仓库，需要仓库主人先把你加进协作者。",
+            }
+        return blank
+
+    cols = (out or "").strip().split("\t")
+    can_push = bool(cols) and cols[0].strip().lower() == "true"
+    real_owner = cols[1].strip() if len(cols) > 1 and cols[1].strip() else owner
+
+    if can_push:
+        res = {"block": False, "known": True, "error": "", "login": login, "owner": real_owner}
+    else:
+        res = {
+            "block": True, "known": True, "login": login, "owner": real_owner,
+            "error": f"{slug} 属于 {real_owner}，当前登录的 {login} 只有只读权限，推不上去。"
+                     f"用 gh auth switch 换成有权限的账号，或确认仓库地址填对了。",
+        }
+    _PERM_CACHE[slug] = (now, res)
+    return res
 
 
 # ─────────────────────────── 环境自检 ───────────────────────────
@@ -1334,6 +1443,12 @@ def release_publish(record: dict, payload: dict) -> dict:
         return {"ok": False, "error": "这个目录不是 Git 仓库"}
     if not _gh_bin():
         return {"ok": False, "error": "没检测到 gh 命令行工具，装一个才能发布：https://cli.github.com"}
+
+    # 和推送同一套预检：仓库不属于当前账号、又没有写权限时，早点说，
+    # 别等资产传了一半才 403（那会在 GitHub 上留一个没用的草稿）。
+    access = check_write_access(slug)
+    if access["block"]:
+        return {"ok": False, "error": access["error"]}
 
     tag = (payload.get("tag") or "").strip()
     if not tag:
@@ -2249,6 +2364,20 @@ MIME = {
 }
 
 
+def _web_version() -> str:
+    """
+    前端资源的版本号 = app.js 的修改时间。
+
+    页面开着好几天是常态，而这期间静态文件可能已经换过好几轮了。
+    浏览器里跑的还是老 JS，表现出来特别迷惑：「明明改了却还是老样子」，
+    甚至弹出一句代码里早就删掉的提示。让前端拿这个版本号对一下，不对就提醒刷新。
+    """
+    try:
+        return str(int((WEB_DIR / "app.js").stat().st_mtime))
+    except OSError:
+        return ""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ProjectHub/1.0"
     protocol_version = "HTTP/1.1"
@@ -2347,7 +2476,8 @@ class Handler(BaseHTTPRequestHandler):
             probe = "probe=1" in (self.path.split("?", 1) + [""])[1]
             return self._ok(state_payload(probe=probe))
         if path == "/api/ping":
-            return self._ok({"app": APP_NAME, "pid": os.getpid()})
+            return self._ok({"app": APP_NAME, "pid": os.getpid(),
+                             "web_version": _web_version()})
         if path == "/api/env":
             force = "force=1" in (self.path.split("?", 1) + [""])[1]
             return self._ok(env_check(force=force))
