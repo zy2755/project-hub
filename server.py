@@ -179,9 +179,53 @@ def load_store() -> dict:
     return _STORE
 
 
-def save_store() -> None:
-    """先写临时文件再替换，避免写一半断电把清单写坏。"""
+BACKUP_DIR = DATA_DIR / "backups"
+BACKUP_KEEP = 30          # 留最近 30 份。再多也没人翻，只是占地方
+
+
+def _backup_now() -> str:
+    """
+    把磁盘上那一版清单复制进 backups/，返回文件名（没得备份返回空串）。
+
+    注意失败一律静默：备份是顺手做的事，不能因为它没写成而拦住真正要保存的数据。
+    """
+    if not STORE_FILE.exists():
+        return ""
+    try:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        n = 0
+        while True:                  # 同一秒里连存两次就有两份，序号补零保证字典序
+            dst = BACKUP_DIR / f"projects-{stamp}-{n:02d}.json"
+            if not dst.exists():
+                break
+            n += 1
+        shutil.copy2(STORE_FILE, dst)
+    except OSError:
+        return ""
+
+    # 只留最近 N 份。按文件名排（名字里就有时间），比 mtime 稳：
+    # 同一秒内的几份 mtime 可能完全一样，按 mtime 排等于随机删。
+    try:
+        olds = sorted((f.name for f in BACKUP_DIR.glob("projects-*.json")), reverse=True)
+        for name in olds[BACKUP_KEEP:]:
+            (BACKUP_DIR / name).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return dst.name
+
+
+def save_store(backup: bool = True) -> None:
+    """
+    先写临时文件再替换，避免写一半断电把清单写坏。
+
+    backup=True 时覆盖前会留一份在 backups/。
+    但「只更新 last_opened」这种高频写盘要传 backup=False —— 打开一次就一份备份，
+    三十份里全是同一份清单，真出事想找也翻不出来。
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if backup:
+        _backup_now()
     tmp = STORE_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(_STORE, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, STORE_FILE)
@@ -2096,6 +2140,221 @@ def delete_project(pid: str) -> bool:
     return False
 
 
+# ─────────────────── 清单导出 / 导入 / 备份恢复 ───────────────────
+#
+# 清单是这软件唯一的「资产」：19 条记录、路径、仓库地址、标签、收藏。
+# 换台机器这些东西不会跟着走，坏了也没有第二份 —— 所以给它三个出口：
+# 导出成文件、自动留底、坏了能挑一份恢复。
+
+EXPORT_FIELDS = ("name", "path", "github", "language", "tags", "description",
+                 "favorite", "created_at", "last_opened")
+
+
+def export_payload() -> dict:
+    """整份清单，字段按白名单挑一遍 —— 别把内部临时字段也导出去。"""
+    with _LOCK:
+        projects = []
+        for p in _STORE["projects"]:
+            row = {k: p.get(k) for k in EXPORT_FIELDS if k in p}
+            row["tags"] = list(row.get("tags") or [])
+            projects.append(row)
+        return {
+            "app": APP_NAME,
+            "version": _STORE.get("version") or 1,
+            "exported_at": now_iso(),
+            "projects": projects,
+            "scan_roots": list(_STORE.get("scan_roots") or []),
+        }
+
+
+def import_projects(data: dict) -> dict:
+    """
+    合并导入：按「本地路径」判重，已存在的跳过，不会覆盖你现在改过的记录。
+
+    为什么不按 id 判重：导出的文件可能来自另一台机器，那边的 id 在这边毫无意义，
+    真正能代表「同一个项目」的是它的本地路径。
+    """
+    rows = data.get("projects")
+    if not isinstance(rows, list):
+        return {"ok": False, "error": "这个文件里没有 projects 列表，不像是本软件导出的清单"}
+
+    added = skipped = 0
+    bad = 0
+    with _LOCK:
+        existing = {os.path.normpath(p.get("path") or "").lower()
+                    for p in _STORE["projects"]}
+        for row in rows:
+            if not isinstance(row, dict):
+                bad += 1
+                continue
+            path = (row.get("path") or "").strip().strip('"')
+            if not path:
+                bad += 1
+                continue
+            path = os.path.normpath(path)
+            key = path.lower()
+            if key in existing:
+                skipped += 1
+                continue
+            _STORE["projects"].append({
+                "id": uuid.uuid4().hex[:10],
+                "name": (row.get("name") or os.path.basename(path) or path).strip(),
+                "path": path,
+                "github": normalize_github(row.get("github")) or "",
+                "language": str(row.get("language") or "").strip(),
+                "tags": [str(t).strip() for t in (row.get("tags") or []) if str(t).strip()],
+                "description": (row.get("description") or "").strip(),
+                "favorite": bool(row.get("favorite")),
+                "created_at": row.get("created_at") or now_iso(),
+                "last_opened": row.get("last_opened"),
+            })
+            existing.add(key)
+            added += 1
+
+        # 扫描根也并进来：换机后「扫描导入」能直接选上次那些目录
+        roots = data.get("scan_roots") or []
+        if isinstance(roots, list):
+            have = {str(r).lower() for r in _STORE.get("scan_roots") or []}
+            for r in roots:
+                r = str(r or "").strip()
+                if r and r.lower() not in have:
+                    _STORE.setdefault("scan_roots", []).append(r)
+                    have.add(r.lower())
+
+        if added:
+            save_store()
+
+    msg = f"导入 {added} 个" if added else "没有新增（路径都已存在）"
+    if skipped:
+        msg += f"，跳过 {skipped} 个重复路径"
+    if bad:
+        msg += f"，{bad} 条格式不对已忽略"
+    log(f"导入清单：新增 {added}，跳过 {skipped}，异常 {bad}")
+    return {"ok": True, "added": added, "skipped": skipped, "bad": bad,
+            "total": len(_STORE["projects"]), "msg": msg}
+
+
+def _backup_time(name: str, fallback: float) -> str:
+    """
+    备份时间优先从文件名里读。
+
+    不能用文件的 mtime —— copy2 会把源文件的修改时间一起带过来，
+    于是「刚才存的备份」会显示成「上次改清单的时间」，看着像没备份成功。
+    """
+    m = re.match(r"projects-(\d{8})-(\d{6})", name)
+    if m:
+        try:
+            t = time.mktime(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S"))
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+        except ValueError:
+            pass
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(fallback))
+
+
+def list_backups() -> list[dict]:
+    """备份列表，新的排前面。项目数读不出来（文件坏了）标成 -1，正好也是个信号。"""
+    if not BACKUP_DIR.is_dir():
+        return []
+    out = []
+    for f in BACKUP_DIR.glob("projects-*.json"):
+        try:
+            st = f.stat()
+            try:
+                n = len(json.loads(f.read_text(encoding="utf-8")).get("projects") or [])
+            except Exception:  # noqa: BLE001  文件坏了也要列出来，让人看见
+                n = -1
+            out.append({
+                "name": f.name,
+                "size": st.st_size,
+                "at": _backup_time(f.name, st.st_mtime),
+                "projects": n,
+            })
+        except OSError:
+            continue
+    out.sort(key=lambda x: x["name"], reverse=True)   # 名字里就有时间戳
+    return out
+
+
+def restore_backup(name: str) -> dict:
+    """
+    用某份备份覆盖当前清单。
+
+    动之前先把「现在这一版」也存一份 —— 万一恢复错了，还能再恢复回来。
+    """
+    safe = os.path.basename(name or "")
+    if not re.fullmatch(r"projects-[\w.-]+\.json", safe):
+        return {"ok": False, "error": "备份文件名不对"}
+    path = BACKUP_DIR / safe
+    if not path.is_file():
+        return {"ok": False, "error": "找不到这份备份，可能已经被自动清理了"}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"备份文件读不出来：{exc}"}
+
+    projects = data.get("projects")
+    if not isinstance(projects, list):
+        return {"ok": False, "error": "这份备份里没有项目列表，不敢覆盖"}
+
+    with _LOCK:
+        _backup_now()                      # 先给现在这版留底
+        _STORE["projects"] = projects
+        if isinstance(data.get("scan_roots"), list):
+            _STORE["scan_roots"] = data["scan_roots"]
+        save_store(backup=False)
+        _PROBE_CACHE.clear()               # 状态全变了，旧缓存别留着误导人
+
+    log(f"恢复备份 {safe}：{len(projects)} 个项目")
+    return {"ok": True, "count": len(projects),
+            "msg": f"已恢复到 {safe}（{len(projects)} 个项目）"}
+
+
+def git_push_all() -> dict:
+    """
+    把所有「本地领先远程」的项目挨个推上去。
+
+    只挑缓存里 ahead>0 的：缓存说没得推就跳过（本来也不该推）；
+    缓存说有就推 —— 哪怕它其实已经同步了，git 也只会回一句 Everything up-to-date，
+    不会出事。
+    """
+    with _LOCK:
+        recs = [dict(p) for p in _STORE["projects"]]
+
+    results = []
+    for rec in recs:
+        st = _PROBE_CACHE.get(rec["id"]) or {}
+        if not st.get("exists") or not st.get("is_git"):
+            continue
+        if (st.get("ahead") or 0) <= 0:
+            continue
+        try:
+            res = git_push(rec)
+        except Exception as exc:  # noqa: BLE001  单个失败不能拖垮整批
+            res = {"ok": False, "error": f"{exc.__class__.__name__}: {exc}"}
+        results.append({
+            "id": rec["id"],
+            "name": rec.get("name") or os.path.basename(rec.get("path") or ""),
+            "ok": bool(res.get("ok")),
+            "msg": res.get("msg") or res.get("error") or "",
+        })
+
+    if results:
+        # 推完重新探一遍，界面上的「待推送」才会跟着归零
+        _PROBE_CACHE.update(probe_many(recs))
+
+    ok_n = sum(1 for r in results if r["ok"])
+    fail_n = len(results) - ok_n
+    if not results:
+        msg = "没有需要推送的项目"
+    elif fail_n:
+        msg = f"推成功 {ok_n} 个，失败 {fail_n} 个"
+    else:
+        msg = f"已推送 {ok_n} 个项目"
+    log(f"全部推送：成功 {ok_n}，失败 {fail_n}")
+    return {"ok": True, "results": results, "pushed": ok_n,
+            "failed": fail_n, "msg": msg}
+
+
 def state_payload(probe: bool = False) -> dict:
     with _LOCK:
         projects = [dict(p) for p in _STORE["projects"]]
@@ -2569,6 +2828,10 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 urls = [p.get("github") or "" for p in _STORE["projects"]]
             return self._ok({"map": repo_visibility(urls, force=force)})
+        if path == "/api/export":
+            return self._ok(export_payload())
+        if path == "/api/backups":
+            return self._ok({"items": list_backups(), "dir": str(BACKUP_DIR)})
         if path == "/api/log":
             qs = (self.path.split("?", 1) + [""])[1]
             m = re.search(r"lines=(\d+)", qs)
@@ -2642,6 +2905,30 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/probe-all":
             return self._ok(state_payload(probe=True))
+
+        if path == "/api/import":
+            return self._ok(import_projects(payload if isinstance(payload, dict) else {}))
+
+        if path == "/api/restore":
+            res = restore_backup((payload or {}).get("name") or "")
+            if not res.get("ok"):
+                return self._fail(res.get("error") or "恢复失败")
+            return self._ok(res, res.get("msg") or "已恢复")
+
+        if path == "/api/push-all":
+            return self._ok(git_push_all())
+
+        if path == "/api/open-folder":
+            # 白名单，只认这几个目录 —— 别让它变成「传什么路径就开什么」的后门
+            target = {"backups": BACKUP_DIR, "data": DATA_DIR}.get(
+                (payload or {}).get("which") or "backups")
+            if not target or not target.is_dir():
+                return self._fail("这个目录还没有内容")
+            try:
+                os.startfile(str(target))  # noqa: S606  Windows 专用
+            except Exception as exc:  # noqa: BLE001
+                return self._fail(f"打不开目录：{exc}")
+            return self._ok({"done": True}, "已打开")
 
         # 批量修路径：plan 只算不落盘，apply 真改
         if path == "/api/repair-paths":
@@ -2770,7 +3057,8 @@ class Handler(BaseHTTPRequestHandler):
             if ok:
                 rec["last_opened"] = now_iso()
                 with _LOCK:
-                    save_store()
+                    # 打开一次就备份一次纯属噪音 —— 这个字段变了不值得留底
+                    save_store(backup=False)
             return self._ok({"done": ok}, msg) if ok else self._fail(msg)
 
         return self._fail("未知接口", 404)

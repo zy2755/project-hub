@@ -698,6 +698,12 @@ body {
   border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
 }
 
+/* 键盘选中的卡片。用 outline 而不是 border：不占布局，也不会让整行卡片跳一下 */
+.card.is-cursor {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .card-head {
   display: flex;
   align-items: flex-start;
@@ -1762,4 +1768,82 @@ body {
   font-size: 11px;
   line-height: 1.5;
   color: var(--amber);
+}
+
+/* ───── 数据与备份弹窗 ───── */
+.data-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.data-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-3);
+}
+.data-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-2);
+}
+.link {
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.link:hover { text-decoration: underline; }
+
+.bk-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 300px;
+  overflow: auto;
+}
+.bk-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  background: var(--bg);
+}
+.bk-time {
+  font-size: 12.5px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.bk-meta { margin-top: 2px; font-size: 11.5px; color: var(--text-3); }
+
+/* ───── 「全部推送」提示条 ───── */
+.pushbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  border-radius: 11px;
+  background: var(--accent-bg);
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.pushbar b { color: var(--accent); font-weight: 700; }
+.pushbar .btn { flex: none; }
+
+@media (max-width: 720px) {
+  .pushbar { flex-direction: column; align-items: stretch; text-align: center; }
 }

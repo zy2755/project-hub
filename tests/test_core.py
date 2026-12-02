@@ -603,5 +603,118 @@ class TestRepoVisibility(unittest.TestCase):
         self.assertEqual(server.repo_visibility(["https://github.com/a/b"]), {})
 
 
+class TestDataSafety(unittest.TestCase):
+    """
+    清单的导出 / 导入 / 备份恢复。
+
+    这堆函数错了不是「界面难看」，是「项目全没了」—— 所以去重、上限、回滚
+    每一条都单独钉一遍。
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ph-data-"))
+        self._old = (server._STORE, server.DATA_DIR, server.STORE_FILE,
+                     server.BACKUP_DIR, server.BACKUP_KEEP)
+        server.DATA_DIR = self.tmp
+        server.STORE_FILE = self.tmp / "projects.json"
+        server.BACKUP_DIR = self.tmp / "backups"
+        server._STORE = {"version": 1, "projects": [], "scan_roots": [], "settings": {}}
+
+    def tearDown(self):
+        (server._STORE, server.DATA_DIR, server.STORE_FILE,
+         server.BACKUP_DIR, server.BACKUP_KEEP) = self._old
+
+    def seed(self, *names):
+        for n in names:
+            server._STORE["projects"].append({
+                "id": n, "name": n, "path": str(self.tmp / n), "github": "",
+                "tags": [], "language": "", "description": "",
+                "favorite": False, "created_at": server.now_iso(), "last_opened": None,
+            })
+
+    def test_export_then_import_merges(self):
+        """导出的东西要能原样导回来，而且不夹带内部 id。"""
+        self.seed("a", "b")
+        snap = server.export_payload()
+        self.assertEqual(len(snap["projects"]), 2)
+        self.assertNotIn("id", snap["projects"][0])   # id 是本机的，换机器没意义
+
+        server._STORE["projects"] = []
+        r = server.import_projects(snap)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["added"], 2)
+        self.assertEqual(len(server._STORE["projects"]), 2)
+
+    def test_import_dedups_by_path(self):
+        """同一份导两次不能变成四份 —— 按本地路径判重。"""
+        self.seed("a")
+        snap = server.export_payload()
+        r = server.import_projects(snap)
+        self.assertEqual(r["added"], 0)
+        self.assertEqual(r["skipped"], 1)
+        self.assertEqual(len(server._STORE["projects"]), 1)
+
+    def test_import_rejects_garbage(self):
+        """不是本软件导出的 JSON：直接拒绝，别把清单改坏。"""
+        r = server.import_projects({"foo": 1})
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["error"])
+
+    def test_save_creates_backup(self):
+        """第二次保存时，磁盘上那一版应该被留底。"""
+        self.seed("a")
+        server.save_store()                       # 首次：没东西可备份
+        self.assertEqual(server.list_backups(), [])
+
+        self.seed("b")
+        server.save_store()
+        items = server.list_backups()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["projects"], 1)  # 备份的是保存前那一版
+
+    def test_no_backup_when_disabled(self):
+        """只更新 last_opened 这种写盘不该产生备份，否则三十份全是噪音。"""
+        self.seed("a")
+        server.save_store()
+        self.seed("b")
+        server.save_store(backup=False)
+        self.assertEqual(server.list_backups(), [])
+
+    def test_backup_keeps_limit(self):
+        """超过上限要淘汰最老的，不然一年后能攒出几千个文件。"""
+        server.BACKUP_KEEP = 3
+        self.seed("a")
+        server.save_store()
+        for i in range(6):
+            self.seed(f"x{i}")
+            server.save_store()
+        self.assertEqual(len(server.list_backups()), 3)
+
+    def test_restore_rolls_back(self):
+        """恢复一份旧备份，项目数要回到当时的样子。"""
+        self.seed("a", "b")
+        server.save_store()
+        name = server._backup_now()
+        self.assertTrue(name)
+
+        server._STORE["projects"] = [p for p in server._STORE["projects"] if p["name"] != "b"]
+        server.save_store()
+        self.assertEqual(len(server._STORE["projects"]), 1)
+
+        r = server.restore_backup(name)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(server._STORE["projects"]), 2)
+
+    def test_restore_rejects_path_traversal(self):
+        """文件名只认自己那套格式，别让它顺着 name 翻到别的目录去。"""
+        r = server.restore_backup("../../../etc/passwd")
+        self.assertFalse(r["ok"])
+
+    def test_restore_missing_file(self):
+        r = server.restore_backup("projects-20200101-000000-00.json")
+        self.assertFalse(r["ok"])
+        self.assertIn("找不到", r["error"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

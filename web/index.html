@@ -60,6 +60,9 @@
     </div>
 
     <div class="side-foot">
+      <button class="ghost" id="dataBtn">
+        <svg class="ico"><use href="#i-box"></use></svg><span>数据与备份</span>
+      </button>
       <button class="ghost" id="logBtn">
         <svg class="ico"><use href="#i-terminal"></use></svg><span>运行日志</span>
       </button>
@@ -80,6 +83,7 @@
       <div class="toolbar">
         <select id="sort" class="select" title="排序">
           <option value="recent">最近提交</option>
+          <option value="opened">最近打开</option>
           <option value="name">按名称</option>
           <option value="status">按状态</option>
           <option value="added">按添加时间</option>
@@ -414,6 +418,35 @@
 </div>
 
 <div class="toast" id="toast" hidden></div>
+
+<!-- ───── 数据与备份 ───── -->
+<div class="overlay" id="dataOverlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <div class="cm-head">
+        <h2>数据与备份</h2>
+        <div class="cm-sub">清单只有这一份，坏了就真没了 —— 这里能导出、能回滚</div>
+      </div>
+      <button class="icon-btn" data-close-data><svg class="ico"><use href="#i-close"></use></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="data-acts">
+        <button class="btn primary" id="dataExport"><svg class="ico"><use href="#i-up"></use></svg>导出清单</button>
+        <button class="btn" id="dataImport"><svg class="ico"><use href="#i-down"></use></svg>导入清单</button>
+        <input type="file" id="dataFile" accept=".json,application/json" hidden>
+      </div>
+      <p class="data-hint">导出的是一个 JSON 文件，换机器时用「导入清单」合并进来 ——
+        按本地路径判重，已存在的跳过，不会覆盖你现在改过的记录。</p>
+
+      <div class="data-head">
+        <span>自动备份</span>
+        <button class="link" id="dataOpenDir">打开备份文件夹</button>
+      </div>
+      <p class="data-hint">每次改动清单前自动留一份，最多保留最近 30 份。恢复前会先把当前这版也存一份。</p>
+      <div class="bk-list" id="bkList"><div class="data-hint">读取中…</div></div>
+    </div>
+  </div>
+</div>
 
 <script src="app.js"></script>
 </body>

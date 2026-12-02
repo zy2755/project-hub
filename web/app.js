@@ -14,6 +14,7 @@ const S = {
   sort: 'recent',
   scanItems: [],
   vis: {},          // slug -> { private: bool }，GitHub 上的公开/私有，查不到就没有键
+  cursor: '',       // 键盘操作时选中的卡片 id
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -221,9 +222,15 @@ function visibleList() {
       S.qSlug = qSlug;
       list = list.filter((p) => slugOf(p.github) === qSlug);
     } else {
-      list = list.filter((p) => [
-        p.name, p.path, p.github, p.description, p.language, (p.tags || []).join(' '),
-      ].join(' ').toLowerCase().includes(q));
+      // 空格当「且」用：「zy git」能同时命中 zy2755 下的 git-practice。
+      // 之前是整串包含匹配，中间差一个字就搜不出来，明明两个词都在。
+      const words = q.split(/\s+/).filter(Boolean);
+      list = list.filter((p) => {
+        const hay = [
+          p.name, p.path, p.github, p.description, p.language, (p.tags || []).join(' '),
+        ].join(' ').toLowerCase();
+        return words.every((w) => hay.includes(w));
+      });
     }
   }
 
@@ -234,6 +241,7 @@ function visibleList() {
 
   const cmp = {
     recent: (a, b) => (b.status?.last_commit_at || '').localeCompare(a.status?.last_commit_at || ''),
+    opened: (a, b) => (b.last_opened || '').localeCompare(a.last_opened || ''),
     name: (a, b) => String(a.name).localeCompare(String(b.name), 'zh'),
     status: (a, b) => statusRank(a) - statusRank(b),
     added: (a, b) => (b.created_at || '').localeCompare(a.created_at || ''),
@@ -407,7 +415,83 @@ function renderCards() {
     return;
   }
 
-  box.innerHTML = `<div class="grid">${list.map(cardHtml).join('')}</div>`;
+  const ahead = S.projects.filter((p) => (p.status?.ahead || 0) > 0);
+  // 搜东西的时候别插这条 —— 搜索结果上方突然冒出「全部推送」很跳戏
+  const showBar = ahead.length && !S.q.trim() && (S.filter === 'all' || S.filter === 'ahead');
+  const bar = showBar ? `<div class="pushbar">
+      <span>还有 <b>${ahead.length}</b> 个项目、共 <b>${
+        ahead.reduce((n, p) => n + p.status.ahead, 0)}</b> 个提交没推上去</span>
+      <button class="btn sm primary" data-act="push-all">全部推送</button>
+    </div>` : '';
+
+  box.innerHTML = `${bar}<div class="grid">${list.map(cardHtml).join('')}</div>`;
+  paintCursor();          // 重绘后把键盘选中框补回来
+}
+
+/* ───────── 键盘操作 ───────── */
+
+/**
+ * j/k 上下移动选中框，Enter 打开，C 提交。
+ *
+ * 用 id 记而不是索引：重绘、筛选、排序都会让索引错位，id 不会。
+ * 不需要鼠标也能把这一屏走完，项目多的时候比摸鼠标快得多。
+ */
+function paintCursor() {
+  const cards = $$('#content .card');
+  cards.forEach((el) => el.classList.toggle('is-cursor', el.dataset.id === S.cursor));
+  const cur = cards.find((el) => el.dataset.id === S.cursor);
+  if (cur) cur.scrollIntoView({ block: 'nearest' });
+}
+
+function moveCursor(step) {
+  const cards = $$('#content .card');
+  if (!cards.length) return;
+  let i = cards.findIndex((el) => el.dataset.id === S.cursor);
+  if (i < 0) i = step > 0 ? -1 : cards.length;     // 还没选中过：往下从第一个开始
+  i = Math.min(cards.length - 1, Math.max(0, i + step));
+  S.cursor = cards[i].dataset.id;
+  paintCursor();
+}
+
+function cursorProject() {
+  return S.projects.find((x) => x.id === S.cursor) || null;
+}
+
+/**
+ * 一次把「本地领先远程」的项目全推上去。
+ *
+ * 推之前把清单摊开给人看一眼 —— 批量操作最怕「不知道它到底动了什么」。
+ * 只推已经提交的 commit，工作区里没提交的改动一概不碰，所以不存在「把半成品推上去」。
+ */
+async function pushAll() {
+  const items = S.projects.filter((p) => (p.status?.ahead || 0) > 0);
+  if (!items.length) return toast('没有待推送的项目');
+
+  const lines = items.map((p) => `· ${p.name}（${p.status.ahead} 个提交）`).join('\n');
+  if (!confirm(`即将推送 ${items.length} 个项目：\n\n${lines}\n\n`
+    + '只推已经提交的 commit，不会碰工作区里没提交的改动。继续？')) return;
+
+  const btn = document.querySelector('[data-act="push-all"]');
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '推送中…'; }
+
+  try {
+    const d = await api('/api/push-all', {});
+    const bad = (d.results || []).filter((r) => !r.ok);
+    if (bad.length) {
+      toast(`${d.msg}：${bad.map((b) => b.name).join('、')}`, true);
+    } else {
+      toast(d.msg || '已推送');
+    }
+    await loadState();
+    silentProbe();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    // 重绘后这个按钮可能已经不在了，先确认它还活着再复位
+    const cur = document.querySelector('[data-act="push-all"]');
+    if (cur && cur === btn) { cur.disabled = false; cur.textContent = old; }
+  }
 }
 
 /* ───────── 操作 ───────── */
@@ -415,9 +499,29 @@ function renderCards() {
 async function doOpen(id, target) {
   try {
     await api('/api/open', { id, target });
+    return true;
   } catch (e) {
     toast(e.message, true);
+    return false;
   }
+}
+
+/** 和后端 now_iso() 同一个格式（本地时间、不带时区后缀），排序时才能按字符串比。 */
+function nowIso() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+    + `T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/**
+ * 打开项目（双击卡片走这里）。
+ * 后端已经写了 last_opened，这里同步更新本地副本 —— 不然「最近打开」排序要等下次刷新才对。
+ */
+async function openCard(p) {
+  if (!(await doOpen(p.id, 'folder'))) return;
+  p.last_opened = nowIso();
+  if (S.sort === 'opened') renderCards();
 }
 
 async function toggleFav(p) {
@@ -1480,6 +1584,8 @@ function bind() {
 
   // 卡片内所有操作（事件委托）
   $('#content').addEventListener('click', (e) => {
+    if (e.target.closest('[data-act="push-all"]')) return pushAll();
+
     const scanTop = e.target.closest('[data-act="scan-top"]');
     if (scanTop) return openScan();
 
@@ -1494,7 +1600,15 @@ function bind() {
     }
 
     const btn = e.target.closest('[data-act]');
-    if (!btn) return;
+    if (!btn) {
+      // 点卡片空白处也把键盘选中框挪过来，j/k 接着往下走才顺手
+      const anyCard = e.target.closest('.card');
+      if (anyCard && anyCard.dataset.id !== S.cursor) {
+        S.cursor = anyCard.dataset.id;
+        paintCursor();
+      }
+      return;
+    }
     const act = btn.dataset.act;
     const card = btn.closest('.card');
     const p = card && S.projects.find((x) => x.id === card.dataset.id);
@@ -1508,6 +1622,17 @@ function bind() {
     if (act === 'del') return removeProject(p);
     if (act === 'fav') return toggleFav(p);
     if (act === 'copy') return copyPath(p.path);
+  });
+
+  // 双击卡片 = 打开文件夹。
+  // 整张卡是屏幕上最大的点击目标，鼠标停上去最自然的动作不该没反应；
+  // 但要避开按钮和可点文字，否则双击「复制路径」会顺手把资源管理器也打开。
+  $('#content').addEventListener('dblclick', (e) => {
+    if (e.target.closest('[data-act], button, input, a, select')) return;
+    const card = e.target.closest('.card');
+    if (!card) return;
+    const p = S.projects.find((x) => x.id === card.dataset.id);
+    if (p) openCard(p);
   });
 
   // 顶栏
@@ -1756,11 +1881,27 @@ function bind() {
       $('#relOverlay').hidden = true;
       $('#repairOverlay').hidden = true;
       $('#findOverlay').hidden = true;
+      $('#dataOverlay').hidden = true;
     }
     if (typing) return;
     if (e.key === '/') { e.preventDefault(); $('#q').focus(); }
     if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openForm(null); }
     if (e.key === 'r' || e.key === 'R') { e.preventDefault(); silentProbe(); }
+
+    // 键盘走列表：j/k 上下，Enter 打开，C 提交
+    if (e.key === 'j' || e.key === 'J') { e.preventDefault(); return moveCursor(1); }
+    if (e.key === 'k' || e.key === 'K') { e.preventDefault(); return moveCursor(-1); }
+    if (e.key === 'Enter') {
+      // 焦点在按钮上时 Enter 是「按这个按钮」，别抢它的活
+      if (document.activeElement?.tagName === 'BUTTON') return;
+      const p = cursorProject();
+      if (p) { e.preventDefault(); openCard(p); }
+      return;
+    }
+    if (e.key === 'c' || e.key === 'C') {
+      const p = cursorProject();
+      if (p) { e.preventDefault(); openCommit(p); }
+    }
   });
 
   // 环境提示条：内容是动态渲染的，用委托
@@ -1775,6 +1916,25 @@ function bind() {
       .then(() => toast('已复制，到终端里粘一下'))
       .catch(() => toast('复制失败，手动输入这条命令', true));
   });
+
+  // 数据与备份
+  $('#dataBtn').addEventListener('click', openData);
+  $('#dataExport').addEventListener('click', exportList);
+  $('#dataImport').addEventListener('click', () => $('#dataFile').click());
+  $('#dataFile').addEventListener('change', (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';            // 清空，同一个文件才能连着导入第二次
+    if (f) importList(f);
+  });
+  $('#dataOpenDir').addEventListener('click', () => {
+    api('/api/open-folder', { which: 'backups' }).catch((e) => toast(e.message, true));
+  });
+  $('#bkList').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-bk]');
+    if (b) restoreBackup(b.dataset.bk);
+  });
+  $$('[data-close-data]').forEach((b) =>
+    b.addEventListener('click', () => { $('#dataOverlay').hidden = true; }));
 
   // 运行日志
   $('#logBtn').addEventListener('click', openLog);
@@ -1879,6 +2039,94 @@ async function loadLog() {
     body.scrollTop = body.scrollHeight;      // 默认停在最新的那条
   } catch (e) {
     body.textContent = '读不到日志：' + e.message;
+  }
+}
+
+/* ───────── 数据与备份 ───────── */
+
+async function openData() {
+  $('#dataOverlay').hidden = false;
+  await loadBackups();
+}
+
+async function loadBackups() {
+  const box = $('#bkList');
+  box.innerHTML = '<div class="data-hint">读取中…</div>';
+  try {
+    const d = await api('/api/backups');
+    renderBackups(d.items || []);
+  } catch (e) {
+    box.innerHTML = `<div class="data-hint">读不到备份列表：${esc(e.message)}</div>`;
+  }
+}
+
+function renderBackups(items) {
+  const box = $('#bkList');
+  if (!items.length) {
+    box.innerHTML = '<div class="data-hint">还没有备份 —— 改一次清单（新增/编辑/删除项目）就会自动留一份。</div>';
+    return;
+  }
+  box.innerHTML = items.map((it) => `
+    <div class="bk-item">
+      <div class="bk-main">
+        <div class="bk-time">${esc(it.at)}</div>
+        <div class="bk-meta">${
+          it.projects < 0 ? '文件读不出来（本身就是个信号）' : `${it.projects} 个项目`
+        } · ${relSize(it.size)}</div>
+      </div>
+      <button class="btn sm" data-bk="${esc(it.name)}">恢复</button>
+    </div>`).join('');
+}
+
+/** 导出成文件下载。不做「另存为」对话框 —— 浏览器默认的下载目录就够用了。 */
+async function exportList() {
+  try {
+    const d = await api('/api/export');
+    const blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `项目管家清单-${nowIso().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    toast(`已导出 ${d.projects.length} 个项目`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function importList(file) {
+  try {
+    const text = await file.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error('这个文件不是有效的 JSON');
+    }
+    const d = await api('/api/import', data);
+    toast(d.msg || '导入完成');
+    await loadState();
+    silentProbe();
+    loadBackups();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function restoreBackup(name) {
+  if (!confirm(`用这份备份覆盖现在的清单？\n\n${name}\n\n当前这版会先自动存一份，恢复错了还能再回来。`)) return;
+  try {
+    const d = await api('/api/restore', { name });
+    toast(d.msg || '已恢复');
+    $('#dataOverlay').hidden = true;
+    await loadState();
+    silentProbe();
+    loadVisibility(true);
+  } catch (e) {
+    toast(e.message, true);
   }
 }
 
