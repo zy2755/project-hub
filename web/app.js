@@ -165,8 +165,30 @@ async function probeOne(id) {
   }
 }
 
-/* ───────── 筛选与排序 ───────── */
+/* ───────── 单个项目直接推送 ───────── */
 
+// 卡片上那个「推送」按钮只在这种情况下出现：工作区没有未提交改动、
+// 但本地有几个 commit 还没推。那唯一能做的事就是推送，没有需要挑选的文件、
+// 也没有需要写的提交说明，再弹一层窗纯属多此一举。
+async function pushOne(p) {
+  if (PUSHING.has(p.id)) return;
+  const n = (p.status && p.status.ahead) || 0;
+  PUSHING.add(p.id);
+  render();                       // 按钮立刻变「推送中…」，让人知道点到了
+  try {
+    await api(`/api/projects/${p.id}/git`, { action: 'push' });
+    // 后端那句「已推送到 main」太笼统，这里补上数量；0 个时留给后端文案
+    if (n) toast(`已推送 ${n} 个提交到 GitHub`);
+    await probeOne(p.id);         // 让「待推送 N」当场归零
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    PUSHING.delete(p.id);
+    render();
+  }
+}
+
+/* ───────── 筛选与排序 ───────── */
 const NAVS = [
   { id: 'all', label: '全部项目', icon: 'i-folder' },
   { id: 'fav', label: '收藏', icon: 'i-star' },
@@ -308,6 +330,10 @@ function renderStats() {
   renderRepairTip();
 }
 
+// 正在推送的项目 id。按钮上写着「推送」，点了就该真的推送，
+// 而不是弹个窗让人再找一次按钮 —— 推送期间按钮显示「推送中…」防重复点。
+const PUSHING = new Set();
+
 function badgesFor(p) {
   const st = p.status;
   const out = [];
@@ -318,9 +344,27 @@ function badgesFor(p) {
   } else if (!st.is_git) {
     out.push(['', '非 Git 仓库']);
   } else {
-    out.push(st.dirty ? ['warn', `● 有改动 ${st.changed}`] : ['ok', '● 干净']);
-    if (st.ahead > 0) out.push(['info', `↑ 待推送 ${st.ahead}`]);
-    if (st.behind > 0) out.push(['info', `↓ 待拉取 ${st.behind}`]);
+    // 头一个徽章讲的是「同步状态」，不是「工作区有没有改动」。
+    // 以前工作区干净就一口咬定写「干净」，可要是有提交没推上去，
+    // 卡片就成了「干净 + 待推送 3」——两个徽章看着像在吵架，
+    // 每次都得解释半天「干净指的是没未提交的改动」。现在只在真的全同步时才说干净。
+    const ahead = st.ahead || 0;
+    const behind = st.behind || 0;
+    if (st.dirty) {
+      out.push(['warn', `● 有改动 ${st.changed}`,
+        '工作区有还没提交的改动']);
+    } else if (!ahead && !behind) {
+      out.push(['ok', '✓ 已同步',
+        '工作区没有未提交的改动，本地和 GitHub 上的内容一致']);
+    }
+    if (ahead > 0) {
+      out.push(['info', `↑ 待推送 ${ahead}`,
+        `${ahead} 个提交本地已经 commit 了，但还没推到 GitHub。工作区本身是干净的`]);
+    }
+    if (behind > 0) {
+      out.push(['info', `↓ 待拉取 ${behind}`,
+        `远程有 ${behind} 个提交本地还没有，点开卡片拉取一下`]);
+    }
     if (st.match === false) {
       out.push(['danger', '远程不一致',
         `登记的是 ${p.github || '（空）'}\n实际 remote 是 ${st.remote || '（未设置）'}`]);
@@ -348,11 +392,12 @@ function cardHtml(p) {
     : (p.description ? `<div class="commit">${esc(p.description)}</div>` : '');
 
   // 「提交」按钮只在真有事可做时出现 —— 干净的仓库多点一个按钮只会碍事
+  const pushing = PUSHING.has(p.id);
   const needsCommit = st.dirty || (st.ahead || 0) > 0;
-  const commitBtn = needsCommit
-    ? `<button class="act commit-cta" data-act="commit" title="${
-        st.dirty ? '提交改动，或推送到 GitHub' : '本地有提交还没推上去'
-      }">${icon('i-commit')}${st.dirty ? '提交' : '推送'}</button>`
+  const commitBtn = needsCommit || pushing
+    ? `<button class="act commit-cta" data-act="commit"${pushing ? ' disabled' : ''} title="${
+        pushing ? '正在推送，稍等' : (st.dirty ? '提交改动，或推送到 GitHub' : '把这几个提交推到 GitHub')
+      }">${icon('i-commit')}${pushing ? '推送中…' : (st.dirty ? '提交' : '推送')}</button>`
     : '';
 
   return `<article class="card" data-id="${p.id}">
@@ -1616,7 +1661,12 @@ function bind() {
 
     if (act === 'folder' || act === 'vscode') return doOpen(p.id, act);
     if (act === 'github') return p.github ? doOpen(p.id, 'github') : openForm(p);
-    if (act === 'commit') return openCommit(p);
+    if (act === 'commit') {
+      // 有未提交的改动 → 进弹窗挑文件、写说明；
+      // 只有「待推送的提交」→ 直接推。按钮上写「推送」就该是推送。
+      if (p.status && !p.status.dirty && (p.status.ahead || 0) > 0) return pushOne(p);
+      return openCommit(p);
+    }
     if (act === 'release') return openRelease(p);
     if (act === 'edit') return openForm(p);
     if (act === 'del') return removeProject(p);
