@@ -11,6 +11,9 @@
 
 ![界面预览](预览.png)
 
+**下载**：不想装 Python 的话，去 [Releases](https://github.com/zy2755/project-hub/releases/latest)
+下 `ProjectHub.exe`（单文件，约 9.6 MB，双击就能用）。
+
 选文件夹用的是内置目录浏览器，Git 仓库会标绿：
 
 ![选择文件夹](预览-选择文件夹.png)
@@ -21,7 +24,7 @@
 
 | 方式 | 适合场景 |
 |---|---|
-| 双击 **`ProjectHub.exe`** | **不想装 Python 就用这个**（`dist/` 里的单文件版，约 10MB） |
+| 双击 **`ProjectHub.exe`** | **不想装 Python 就用这个**。从 [Releases](https://github.com/zy2755/project-hub/releases/latest) 下载单文件版（约 9.6MB），放在任意目录即可 |
 | 双击 **`启动项目管家.bat`** | 从源码跑。会留一个黑窗口显示日志，关掉即退出 |
 | 双击 **`静默启动.vbs`** | 后台跑，不弹黑框。适合做成开机自启 |
 | 命令行 `python server.py` | 调试用。加 `--no-open` 参数可以不自动打开窗口 |
