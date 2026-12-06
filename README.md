@@ -12,7 +12,7 @@
 ![界面预览](预览.png)
 
 **下载**：不想装 Python 的话，去 [Releases](https://github.com/zy2755/project-hub/releases/latest)
-下 `ProjectHub.exe`（单文件，约 9.6 MB，双击就能用）。
+下 `ProjectHub.exe`（单文件，约 11 MB，双击就能用）。
 
 选文件夹用的是内置目录浏览器，Git 仓库会标绿：
 
