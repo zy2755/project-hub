@@ -49,11 +49,30 @@ function slugOf(u) {
 
 /* ───────── 与后端通信 ───────── */
 
-async function api(path, body) {
+// 请求一律带超时。没有超时的话，只要服务端某一趟卡住（网络挂起、git 等凭据），
+// 这个 Promise 就永远不落地 —— 按钮会一直停在「推送中…」，用户只能刷新页面。
+// 普通接口 30 秒够用；git 推送/拉取可能真的要久，单独给 3 分钟。
+const API_TIMEOUT = 30000;
+const API_SLOW = 180000;
+
+async function api(path, body, ms = API_TIMEOUT) {
   const opt = body === undefined
     ? { method: 'GET' }
     : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
-  const res = await fetch(path, opt);
+  const ctl = new AbortController();
+  opt.signal = ctl.signal;
+  const timer = setTimeout(() => ctl.abort(), ms);
+  let res;
+  try {
+    res = await fetch(path, opt);
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      throw new Error(`等了 ${Math.round(ms / 1000)} 秒没响应，网络可能卡住了，过一会儿再试`);
+    }
+    throw new Error('连不上后台服务，确认它还开着');
+  } finally {
+    clearTimeout(timer);
+  }
   let json;
   try {
     json = await res.json();
@@ -160,8 +179,10 @@ async function probeOne(id) {
       p.status = st;
       render();
     }
-  } catch {
-    // 探测失败就保持原样，不打扰用户
+  } catch (e) {
+    // 探测失败就保持原样，不打扰用户；但一定要留在控制台里 ——
+    // 之前它静默吞掉了一个 404，害得「推完还显示待推送」查了好久
+    console.warn('单独探测失败：', e.message);
   }
 }
 
@@ -174,12 +195,18 @@ async function pushOne(p) {
   if (PUSHING.has(p.id)) return;
   const n = (p.status && p.status.ahead) || 0;
   PUSHING.add(p.id);
-  render();                       // 按钮立刻变「推送中…」，让人知道点到了
+  // 先给一句「收到了」，不然点下去只是按钮变灰，像什么都没发生
+  toast(n ? `正在推送 ${n} 个提交…` : '正在推送…');
+  render();                       // 按钮立刻变「推送中…」防重复点
   try {
-    await api(`/api/projects/${p.id}/git`, { action: 'push' });
-    // 后端那句「已推送到 main」太笼统，这里补上数量；0 个时留给后端文案
-    if (n) toast(`已推送 ${n} 个提交到 GitHub`);
-    await probeOne(p.id);         // 让「待推送 N」当场归零
+    const res = await api(`/api/projects/${p.id}/git`, { action: 'push' }, API_SLOW);
+    // 后端把最新的探测结果一起回传了，直接拿来更新卡片，
+    // 不用再跑一趟单独的探测（少一次往返，也少一个可能失败的点）
+    const target = S.projects.find((x) => x.id === p.id);
+    if (target && res && res.status) target.status = res.status;
+    else await probeOne(p.id);
+    if (n) toast(`${n} 个提交已推到 GitHub`);
+    if (res && res.error) toast(res.error, true);   // 提交成功但推送失败时后端会带这句
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -1282,7 +1309,7 @@ async function runSync(action) {
   renderCommit();
 
   try {
-    const res = await api(`/api/projects/${CM.id}/git`, { action });
+    const res = await api(`/api/projects/${CM.id}/git`, { action }, API_SLOW);
     const next = res.detail.files || [];
     CM.detail = res.detail;
     // 拉取可能带来新文件：全选的继续保持全选，部分选择的按原样过滤

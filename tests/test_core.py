@@ -716,5 +716,86 @@ class TestDataSafety(unittest.TestCase):
         self.assertIn("找不到", r["error"])
 
 
+class TestHttpGetRoutes(unittest.TestCase):
+    """
+    真起一个 HTTP 服务，用 GET 打一遍接口。
+
+    纯函数测试盖不住「路由注册到了错误的方法里」这类错：
+    `/api/projects/<id>/probe` 曾经只写在 do_POST 里，而前端一直用 GET，
+    于是每次都吃 404 —— 偏偏探测失败是被静默吞掉的，界面上只表现为
+    「推送成功了，卡片还挂着待推送」。这种 bug 只有真发一次请求才能发现。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import http.client
+        import random
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        cls._http = http.client
+        cls._old_store = server._STORE
+        cls.tmp = Path(tempfile.mkdtemp(prefix="ph-http-"))
+        server._STORE = {
+            "version": 1,
+            "projects": [{
+                "id": "abc123", "name": "假项目", "path": str(cls.tmp / "nope"),
+                "github": "", "tags": [], "language": "", "description": "",
+                "favorite": False, "created_at": server.now_iso(), "last_opened": None,
+            }],
+            "scan_roots": [], "settings": {},
+        }
+
+        # 端口从 20000 往上试：这台机器的动态端口范围是 1024–15000，
+        # 落在里面的端口可能已经被出站连接占作源端口，绑不上（WinError 10013）
+        cls.httpd = None
+        for _ in range(10):
+            port = random.randint(20000, 40000)
+            try:
+                cls.httpd = ThreadingHTTPServer(("127.0.0.1", port), server.Handler)
+                break
+            except OSError:
+                continue
+        if cls.httpd is None:
+            raise unittest.SkipTest("没找到能绑的端口")
+        cls.port = cls.httpd.server_address[1]
+        cls.httpd.RequestHandlerClass.log_message = lambda *a, **k: None  # 别刷屏
+        cls.th = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.th.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        server._STORE = cls._old_store
+
+    def get(self, path):
+        conn = self._http.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request("GET", path)          # 直连，绕开环境变量里的代理
+            r = conn.getresponse()
+            return r.status, json.loads(r.read().decode("utf-8"))
+        finally:
+            conn.close()
+
+    def test_probe_route_accepts_get(self):
+        """前端用的就是 GET，这条必须通。"""
+        code, body = self.get("/api/projects/abc123/probe")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("ahead", body["data"])
+        self.assertEqual(body["data"]["ahead"], 0)
+
+    def test_probe_unknown_project_is_404(self):
+        code, body = self.get("/api/projects/ffffff/probe")
+        self.assertEqual(code, 404)
+        self.assertFalse(body["ok"])
+
+    def test_state_route_works(self):
+        code, body = self.get("/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["data"]["projects"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

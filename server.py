@@ -2856,6 +2856,18 @@ class Handler(BaseHTTPRequestHandler):
             log(f"按链接反查 {res['slug']} → 命中 {len(res['hits'])} 处"
                 f"（扫了 {res['scanned']} 个仓库）")
             return self._ok(res)
+        # 单独探一个项目：卡片上点推送、打开提交弹窗时用它把状态拉新。
+        # 前端发的是 GET，所以必须注册在 GET 分支 —— 以前只写在 do_POST 里，
+        # 前端每次 GET 都吃 404「未知接口」，而探测失败又被静默吞掉，
+        # 表现就是「推完了卡片还挂着待推送」。
+        m = re.fullmatch(r"/api/projects/([0-9a-f]+)/probe", path)
+        if m:
+            rec = find_project(m.group(1))
+            if not rec:
+                return self._fail("项目不存在", 404)
+            st = probe_project(rec)
+            _PROBE_CACHE[rec["id"]] = st
+            return self._ok(st)
         m = re.fullmatch(r"/api/projects/([0-9a-f]+)/git", path)
         if m:
             rec = find_project(m.group(1))
@@ -2970,12 +2982,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._fail("未知操作：" + (action or "（空）"))
 
-            # 状态变了，顺手刷新缓存 —— 卡片上的徽章不用等下一次全量探测
-            _PROBE_CACHE[rec["id"]] = probe_project(rec)
+            # 状态变了，顺手刷新缓存 —— 卡片上的徽章不用等下一次全量探测。
+            # 这份状态直接塞进响应里，前端拿到就能改卡片，不必再多跑一趟探测
+            # （那一趟以前正好撞上 probe 的 GET 404，于是「推完还显示待推送」）。
+            st = probe_project(rec)
+            _PROBE_CACHE[rec["id"]] = st
             if not res.get("ok"):
                 return self._fail(res.get("error") or "操作失败")
             # 注意：提交成功但推送失败时 ok=True 而 error 有值，前端要能看到这段
-            return self._ok(res, res.get("msg") or "")
+            return self._ok({**res, "status": st}, res.get("msg") or "")
 
         if path == "/api/scan":
             root = (payload.get("root") or "").strip()
