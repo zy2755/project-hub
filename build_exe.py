@@ -158,6 +158,17 @@ def build() -> int:
     if not ICO.is_file():
         make_icon()
 
+    # 先确认这个解释器里真有 PyInstaller。直接调的话，一台机器装了不止一个
+    # Python 时很容易撞上「No module named PyInstaller」，而真正的原因是这个
+    # `python` 不是装了依赖的那个 —— 光看报错会以为是 PyInstaller 坏了。
+    probe = subprocess.run([sys.executable, "-c", "import PyInstaller"],
+                           capture_output=True)
+    if probe.returncode != 0:
+        print(f"[x] 这个 Python 里没有 PyInstaller：{sys.executable}")
+        print("    装一下：  python -m pip install pyinstaller")
+        print("    或者用装了它的解释器跑：  C:\\Python314\\python.exe build_exe.py")
+        return 1
+
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean", "--onefile", "--noconsole",
