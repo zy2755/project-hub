@@ -1845,9 +1845,18 @@ function bind() {
   $$('[data-close]').forEach((b) => b.addEventListener('click', () => { $('#formOverlay').hidden = true; }));
   $$('[data-close-scan]').forEach((b) => b.addEventListener('click', () => { $('#scanOverlay').hidden = true; }));
   $$('[data-close-commit]').forEach((b) => b.addEventListener('click', () => { $('#commitOverlay').hidden = true; }));
-  $$('.overlay').forEach((ov) => ov.addEventListener('click', (e) => {
-    if (e.target === ov) ov.hidden = true;
-  }));
+  // 点遮罩关弹窗：必须「在遮罩上按下、又在遮罩上松开」才算。
+  // 以前用 click 判断，会被拖选坑到：在输入框里按住拖出弹窗，松开时落在遮罩上，
+  // 浏览器把 click 派给二者的最近共同祖先（就是遮罩），e.target 正好等于遮罩，
+  // 于是「鼠标滑出选区」就把窗口关了。改成按下/松开成对判定，拖选再也不误触。
+  $$('.overlay').forEach((ov) => {
+    let downOnBackdrop = false;
+    ov.addEventListener('pointerdown', (e) => { downOnBackdrop = (e.target === ov); });
+    ov.addEventListener('pointerup', (e) => {
+      if (downOnBackdrop && e.target === ov) ov.hidden = true;
+      downOnBackdrop = false;
+    });
+  });
 
   // 提交面板：勾选文件
   $('#cmFiles').addEventListener('change', (e) => {
