@@ -326,6 +326,32 @@
   </div>
 </div>
 
+<!-- ───── 推送预览弹窗 ───── -->
+<div class="overlay" id="pushOverlay" hidden>
+  <div class="modal push-modal" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <div class="cm-head">
+        <h2>推送到 GitHub</h2>
+        <div class="cm-sub" id="pushSub"></div>
+      </div>
+      <button class="icon-btn" data-close-push><svg class="ico"><use href="#i-close"></use></svg></button>
+    </div>
+
+    <div class="push-body">
+      <div class="push-route" id="pushRoute"></div>
+      <div class="push-sum" id="pushSum"></div>
+      <div id="pushNote"></div>
+      <div class="push-list" id="pushList"></div>
+    </div>
+
+    <div class="modal-foot">
+      <span class="grow" id="pushInfo"></span>
+      <button class="btn" data-close-push>取消</button>
+      <button class="btn primary" id="pushConfirm" disabled>推送</button>
+    </div>
+  </div>
+</div>
+
 <!-- ───── 发布 Release 弹窗 ───── -->
 <div class="overlay" id="relOverlay" hidden>
   <div class="modal release-modal" role="dialog" aria-modal="true">

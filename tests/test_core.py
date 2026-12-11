@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -716,6 +718,89 @@ class TestDataSafety(unittest.TestCase):
         self.assertIn("找不到", r["error"])
 
 
+class TestGitOutgoing(unittest.TestCase):
+    """
+    推送预览：git_outgoing 只读本地 git，把「本地领先远程」的提交列出来。
+    这是「推之前先看一眼」的数据源 —— 列错了，用户就会照着错的信息盲推。
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ph-out-"))
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self._run("init", "-q", "-b", "main")
+        (self.work / "a.txt").write_text("hello\n", encoding="utf-8")
+        self._run("add", ".")
+        self._run("commit", "-q", "-m", "第一次提交")
+
+        # 本地 bare 当远程，全程不过网络，测试才不会被代理/账号拖慢
+        self.remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.remote)],
+                       check=True, capture_output=True, timeout=60, **self._kw)
+        self._run("remote", "add", "origin", str(self.remote))
+        self._run("push", "-q", "-u", "origin", "main")
+
+        # 再走一个提交，让本地「领先远程 1 个」
+        (self.work / "b.txt").write_text("第二版\n", encoding="utf-8")
+        self._run("add", ".")
+        self._run("commit", "-q", "-m", "加了 b.txt")
+
+    @property
+    def _kw(self):
+        return {"creationflags": 0x08000000} if WIN else {}
+
+    def _run(self, *args):
+        subprocess.run(
+            ["git", "-C", str(self.work),
+             "-c", "commit.gpgsign=false",
+             "-c", "user.name=测试", "-c", "user.email=t@example.com", *args],
+            check=True, capture_output=True, timeout=60, **self._kw)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _rec(self):
+        return {"id": "out1", "name": "预览测试", "path": str(self.work), "github": ""}
+
+    def test_lists_ahead_commits(self):
+        d = server.git_outgoing(self._rec())
+        self.assertTrue(d["ok"], d.get("error"))
+        self.assertEqual(d["branch"], "main")
+        self.assertEqual(d["upstream"], "origin/main")
+        self.assertEqual(d["count"], 1)
+        self.assertEqual(len(d["commits"]), 1)
+        c = d["commits"][0]
+        self.assertEqual(c["subject"], "加了 b.txt")
+        self.assertTrue(c["hash"])
+        self.assertEqual(c["author"], "测试")
+        self.assertTrue(c["when"])
+        self.assertGreaterEqual(d["stat"]["files"], 1)
+        self.assertFalse(d["no_upstream"])
+        self.assertFalse(d["truncated"])
+
+    def test_missing_path_reports_error(self):
+        d = server.git_outgoing({"id": "zz", "path": str(self.tmp / "nope")})
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["error"], "本地路径不存在")
+
+    def test_not_a_repo_reports_error(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        d = server.git_outgoing({"id": "zz", "path": str(plain)})
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["error"], "这个目录还不是 Git 仓库")
+
+    def test_no_upstream_lists_whole_branch(self):
+        """首次推送：没有上游时把整条分支列出来，前端据此提示「将新建远程分支」。"""
+        self._run("remote", "remove", "origin")
+        d = server.git_outgoing(self._rec())
+        self.assertTrue(d["ok"], d.get("error"))
+        self.assertTrue(d["no_upstream"])
+        self.assertIsNone(d["upstream"])
+        self.assertEqual(d["count"], 2)
+        self.assertEqual(len(d["commits"]), 2)
+
+
 class TestHttpGetRoutes(unittest.TestCase):
     """
     真起一个 HTTP 服务，用 GET 打一遍接口。
@@ -785,6 +870,14 @@ class TestHttpGetRoutes(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertIn("ahead", body["data"])
         self.assertEqual(body["data"]["ahead"], 0)
+
+    def test_outgoing_route_accepts_get(self):
+        """推送预览接口：前端也用 GET，路由必须注册在 GET 分支里。"""
+        code, body = self.get("/api/projects/abc123/outgoing")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["data"]["ok"])      # 路径不存在，函数自己带了 error
+        self.assertEqual(body["data"]["error"], "本地路径不存在")
 
     def test_probe_unknown_project_is_404(self):
         code, body = self.get("/api/projects/ffffff/probe")

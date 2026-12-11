@@ -186,12 +186,119 @@ async function probeOne(id) {
   }
 }
 
-/* ───────── 单个项目直接推送 ───────── */
+/* ───────── 推送：先看清楚，再出门 ───────── */
 
-// 卡片上那个「推送」按钮只在这种情况下出现：工作区没有未提交改动、
-// 但本地有几个 commit 还没推。那唯一能做的事就是推送，没有需要挑选的文件、
-// 也没有需要写的提交说明，再弹一层窗纯属多此一举。
-async function pushOne(p) {
+const PUSH = { id: null, data: null, busy: false };
+
+// 卡片上的「推送」按钮只在「工作区干净、但有提交没推」时出现。
+// 点了先开预览：到底哪几个提交要出门，看明白了再按确认。
+// 推送是不可逆的对外动作，上一次改成「点一下就推」是为了让按钮名副其实，
+// 但盲推一次代价太大 —— 现在补上这一步，按钮仍然只点一次就能推（多一次确认而已）。
+async function openPushPreview(p) {
+  PUSH.id = p.id;
+  PUSH.data = null;
+  PUSH.busy = false;
+  $('#pushSub').textContent = p.name;
+  $('#pushRoute').innerHTML = '<span>读取中…</span>';
+  $('#pushSum').innerHTML = '';
+  $('#pushNote').innerHTML = '';
+  $('#pushInfo').textContent = '';
+  $('#pushList').innerHTML = '<div class="push-loading">正在读取待推送的提交…</div>';
+  const btn = $('#pushConfirm');
+  btn.disabled = true;
+  btn.textContent = '读取中…';
+  $('#pushOverlay').hidden = false;
+
+  try {
+    const d = await api(`/api/projects/${p.id}/outgoing`);
+    if (PUSH.id !== p.id) return;        // 期间又点了别的项目，丢掉这次结果
+    PUSH.data = d;
+    renderPushPreview();
+  } catch (e) {
+    $('#pushList').innerHTML = `<div class="push-empty">${esc(e.message)}</div>`;
+    btn.textContent = '推送';
+  }
+}
+
+function renderPushPreview() {
+  const d = PUSH.data;
+  if (!d) return;
+  const btn = $('#pushConfirm');
+
+  if (!d.ok) {
+    $('#pushRoute').innerHTML = '';
+    $('#pushList').innerHTML = `<div class="push-empty">${esc(d.error || '读不出来')}</div>`;
+    btn.disabled = true;
+    btn.textContent = '推送';
+    return;
+  }
+
+  const n = d.count || 0;
+  const branch = d.branch || 'HEAD';
+  const up = d.upstream || (d.no_upstream ? `origin/${branch}（新建）` : '（无上游）');
+
+  $('#pushRoute').innerHTML = `<b>${esc(branch)}</b><span class="arrow">→</span>`
+    + `<b>${esc(up)}</b>`
+    + (d.slug ? `<span class="arrow">·</span><span>${esc(d.slug)}</span>` : '');
+
+  const st = d.stat || {};
+  const sum = [`<span><span class="num">${n}</span> 个提交</span>`];
+  if (st.files) {
+    sum.push(`<span><span class="num">${st.files}</span> 个文件</span>`);
+    sum.push(`<span class="add">+${st.add}</span>`);
+    if (st.del) sum.push(`<span class="del">−${st.del}</span>`);   // 0 就别挂个 −0 了
+  }
+  $('#pushSum').innerHTML = sum.join('');
+
+  let note = '';
+  if (d.no_upstream) {
+    note += `<div class="push-note">这条分支还没有上游，推送会新建 `
+      + `<b>origin/${esc(branch)}</b> 并把它设为跟踪分支。</div>`;
+  }
+  if (d.access && d.access.foreign) {
+    note += `<div class="push-note">这个仓库属于 <b>${esc(d.access.owner)}</b>，`
+      + `当前登录的是 <b>${esc(d.access.login)}</b>。真推送时会再查一次写权限。</div>`;
+  }
+  $('#pushNote').innerHTML = note;
+
+  if (!n) {
+    $('#pushList').innerHTML = '<div class="push-empty">本地和远程已经一致，没有要推的提交</div>';
+    btn.disabled = true;
+    btn.textContent = '没有可推送的提交';
+    return;
+  }
+
+  const rows = (d.commits || []).map((c) => `<div class="push-item">
+      <span class="push-hash">${esc(c.hash)}</span>
+      <span class="push-subj" title="${esc(c.subject)}">${esc(c.subject)}</span>
+      <span class="push-when">${esc(relTime(c.when))}</span>
+    </div>`).join('');
+
+  // 后端最多列 80 条，多的就明说，别让人以为全在这儿了
+  const rest = n - (d.commits || []).length;
+  const more = rest > 0
+    ? `<div class="push-item"><span class="push-subj" style="color:var(--text-3)">…还有 ${rest} 个提交没列出来</span></div>`
+    : '';
+
+  $('#pushList').innerHTML = rows + more;
+  $('#pushInfo').textContent = d.slug ? `推送到 ${d.slug}` : '';
+  btn.disabled = false;
+  btn.textContent = `推送 ${n} 个提交`;
+}
+
+// 预览里点了确认，才真正开始推
+async function confirmPush() {
+  if (PUSH.busy || !PUSH.data || !PUSH.data.ok) return;
+  const p = S.projects.find((x) => x.id === PUSH.id);
+  if (!p) return;
+  PUSH.busy = true;
+  $('#pushConfirm').disabled = true;
+  $('#pushConfirm').textContent = '推送中…';
+  $('#pushOverlay').hidden = true;        // 进度交给卡片按钮和 toast 说
+  await doPush(p);
+}
+
+async function doPush(p) {
   if (PUSHING.has(p.id)) return;
   const n = (p.status && p.status.ahead) || 0;
   PUSHING.add(p.id);
@@ -385,8 +492,10 @@ function badgesFor(p) {
         '工作区没有未提交的改动，本地和 GitHub 上的内容一致']);
     }
     if (ahead > 0) {
+      // 第 5 个参数是 data-act：点这个徽章能直接看看是哪几个提交要走
       out.push(['info', `↑ 待推送 ${ahead}`,
-        `${ahead} 个提交本地已经 commit 了，但还没推到 GitHub。工作区本身是干净的`]);
+        `${ahead} 个提交本地已经 commit 了，但还没推到 GitHub。工作区本身是干净的`
+        + '\n点一下可以查看具体是哪些提交', null, 'push-preview']);
     }
     if (behind > 0) {
       out.push(['info', `↓ 待拉取 ${behind}`,
@@ -407,8 +516,9 @@ function badgesFor(p) {
   if (st && st.is_git && st.branch && st.branch !== 'HEAD') out.push(['', st.branch]);
   if (p.language) out.push(['tag', p.language]);
   (p.tags || []).slice(0, 3).forEach((t) => out.push(['tag', t]));
-  return out.map(([cls, txt, tip, ico]) =>
-    `<span class="badge ${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${
+  return out.map(([cls, txt, tip, ico, act]) =>
+    `<span class="badge ${cls}${act ? ' clickable' : ''}"`
+    + `${act ? ` data-act="${act}"` : ''}${tip ? ` title="${esc(tip)}"` : ''}>${
       ico ? icon(ico) : ''}${esc(txt)}</span>`).join('');
 }
 
@@ -423,7 +533,7 @@ function cardHtml(p) {
   const needsCommit = st.dirty || (st.ahead || 0) > 0;
   const commitBtn = needsCommit || pushing
     ? `<button class="act commit-cta" data-act="commit"${pushing ? ' disabled' : ''} title="${
-        pushing ? '正在推送，稍等' : (st.dirty ? '提交改动，或推送到 GitHub' : '把这几个提交推到 GitHub')
+        pushing ? '正在推送，稍等' : (st.dirty ? '提交改动，或推送到 GitHub' : '看看哪几个提交要推，确认了再走')
       }">${icon('i-commit')}${pushing ? '推送中…' : (st.dirty ? '提交' : '推送')}</button>`
     : '';
 
@@ -1688,10 +1798,11 @@ function bind() {
 
     if (act === 'folder' || act === 'vscode') return doOpen(p.id, act);
     if (act === 'github') return p.github ? doOpen(p.id, 'github') : openForm(p);
+    if (act === 'push-preview') return openPushPreview(p);
     if (act === 'commit') {
       // 有未提交的改动 → 进弹窗挑文件、写说明；
-      // 只有「待推送的提交」→ 直接推。按钮上写「推送」就该是推送。
-      if (p.status && !p.status.dirty && (p.status.ahead || 0) > 0) return pushOne(p);
+      // 只剩「待推送的提交」→ 先给预览，看清楚了再推。
+      if (p.status && !p.status.dirty && (p.status.ahead || 0) > 0) return openPushPreview(p);
       return openCommit(p);
     }
     if (act === 'release') return openRelease(p);
@@ -1845,6 +1956,8 @@ function bind() {
   $$('[data-close]').forEach((b) => b.addEventListener('click', () => { $('#formOverlay').hidden = true; }));
   $$('[data-close-scan]').forEach((b) => b.addEventListener('click', () => { $('#scanOverlay').hidden = true; }));
   $$('[data-close-commit]').forEach((b) => b.addEventListener('click', () => { $('#commitOverlay').hidden = true; }));
+  $$('[data-close-push]').forEach((b) => b.addEventListener('click', () => { $('#pushOverlay').hidden = true; }));
+  $('#pushConfirm').addEventListener('click', confirmPush);
   // 点遮罩关弹窗：必须「在遮罩上按下、又在遮罩上松开」才算。
   // 以前用 click 判断，会被拖选坑到：在输入框里按住拖出弹窗，松开时落在遮罩上，
   // 浏览器把 click 派给二者的最近共同祖先（就是遮罩），e.target 正好等于遮罩，
@@ -1964,6 +2077,7 @@ function bind() {
       $('#scanOverlay').hidden = true;
       $('#pickerOverlay').hidden = true;
       $('#commitOverlay').hidden = true;
+      $('#pushOverlay').hidden = true;
       $('#relOverlay').hidden = true;
       $('#repairOverlay').hidden = true;
       $('#findOverlay').hidden = true;

@@ -786,6 +786,119 @@ def git_detail(record: dict) -> dict:
     return info
 
 
+def git_outgoing(record: dict) -> dict:
+    """
+    推送前先看一眼：把「本地领先远程」的那些提交列出来。
+
+    全部走本地 git，不联网、也不查写权限 —— 所以点开是秒开的，
+    真正该拦人的多账号预检留到 git_push() 那一刻再做。
+    """
+    path = (record.get("path") or "").strip()
+    out = {
+        "ok": False,
+        "error": None,
+        "branch": None,
+        "upstream": None,
+        "remote": record.get("github") or "",
+        "slug": record.get("github") or "",
+        "count": 0,
+        "commits": [],
+        "stat": {"files": 0, "add": 0, "del": 0},
+        "no_upstream": False,
+        "truncated": False,
+        "access": {"login": "", "owner": "", "foreign": False},
+    }
+    if not path or not os.path.isdir(path):
+        out["error"] = "本地路径不存在"
+        return out
+    if not os.path.exists(os.path.join(path, ".git")):
+        out["error"] = "这个目录还不是 Git 仓库"
+        return out
+
+    branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD", timeout=8) or ""
+    out["branch"] = branch or None
+    if not branch:
+        out["error"] = "读不到当前分支"
+        return out
+    if branch == "HEAD":
+        out["error"] = "当前处于游离 HEAD 状态，没有可推送的分支"
+        return out
+
+    up = _git(path, "rev-parse", "--abbrev-ref", "@{u}", timeout=8) or None
+    out["upstream"] = up
+    out["remote"] = _git(path, "config", "--get", "remote.origin.url", timeout=6) \
+        or out["remote"]
+
+    stat_rng = None            # 只有能跟某个远程状态比较时才算行数
+    if up:
+        rng = f"{up}..HEAD"
+        stat_rng = rng
+    else:
+        # 还没有上游：推送会 -u origin <branch>，等于把这条分支整个传上去。
+        # 如果远程已经存在同名分支，就还是按「落后多少」来算，别吓人。
+        out["no_upstream"] = True
+        if _git(path, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}",
+                timeout=8):
+            rng = f"origin/{branch}..HEAD"
+            stat_rng = rng
+        else:
+            rng = "HEAD"       # 首次推送：列整条分支
+
+    try:
+        out["count"] = int((_git(path, "rev-list", "--count", rng, timeout=10) or "0").strip() or 0)
+    except ValueError:
+        out["count"] = 0
+
+    # 列表给够但别无限给：一千个提交铺出来，前端渲染和眼睛都受不了
+    LIMIT = 80
+    # 时间给 ISO 原文，让前端用自己的 relTime 统一成中文（「3 分钟前」），
+    # 直接取 %ar 会拿到 git 的英文 "3 minutes ago"，两种说法并排很出戏
+    code, log_out, _ = _git_run(
+        path, "log", f"-{LIMIT}", "--format=%h%x1f%s%x1f%an%x1f%cI", rng, timeout=15)
+    if code == 0 and log_out:
+        for line in log_out.splitlines():
+            seg = line.split("\x1f")
+            if len(seg) >= 4:
+                out["commits"].append({
+                    "hash": seg[0],
+                    "subject": seg[1],
+                    "author": seg[2],
+                    "when": seg[3],
+                })
+    out["truncated"] = out["count"] > len(out["commits"])
+
+    if stat_rng:
+        num = _git(path, "diff", "--numstat", stat_rng, timeout=20)
+        if num:
+            files = add = dele = 0
+            for line in num.splitlines():
+                seg = line.split("\t")
+                if len(seg) < 3:
+                    continue
+                files += 1
+                # 二进制文件是 "-"，减不了也不该当 0 加进去
+                if seg[0].isdigit():
+                    add += int(seg[0])
+                if seg[1].isdigit():
+                    dele += int(seg[1])
+            out["stat"] = {"files": files, "add": add, "del": dele}
+
+    # 仓库归谁、我登录的是谁 —— 只用本地信息，打开预览不会为它等网络
+    parts = split_remote(out["remote"])
+    if parts and (parts[0] == "github.com" or parts[0].endswith(".github.com")):
+        login = _gh_account()
+        owner = parts[1]
+        out["slug"] = f"{owner}/{parts[2]}" if parts[2] else owner
+        out["access"] = {
+            "login": login,
+            "owner": owner,
+            "foreign": bool(login) and login.lower() != owner.lower(),
+        }
+
+    out["ok"] = True
+    return out
+
+
 DIFF_MAX_LINES = 1200      # 再多前端也看不过来，而且大 diff 会把页面拖卡
 DIFF_MAX_CHARS = 260_000
 
@@ -2874,6 +2987,13 @@ class Handler(BaseHTTPRequestHandler):
             if not rec:
                 return self._fail("项目不存在", 404)
             return self._ok(git_detail(rec))
+        # 推送前的预览：列清楚到底哪几个提交要出门。纯本地 git，点开即显示
+        m = re.fullmatch(r"/api/projects/([0-9a-f]+)/outgoing", path)
+        if m:
+            rec = find_project(m.group(1))
+            if not rec:
+                return self._fail("项目不存在", 404)
+            return self._ok(git_outgoing(rec))
         m = re.fullmatch(r"/api/projects/([0-9a-f]+)/diff", path)
         if m:
             rec = find_project(m.group(1))
@@ -2958,6 +3078,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ok(
                     {"done": res["done"], "skipped": res["skipped"]}, res["msg"])
             return self._fail(f"未知操作：{action}")
+
+        # 推送预览（前端走 GET，这里也留一份，免得以后有人用 POST 调却吃 404）
+        m = re.fullmatch(r"/api/projects/([0-9a-f]+)/outgoing", path)
+        if m:
+            rec = find_project(m.group(1))
+            if not rec:
+                return self._fail("项目不存在", 404)
+            return self._ok(git_outgoing(rec))
 
         # 提交 / 推送 / 拉取：一个入口，用 action 区分
         m = re.fullmatch(r"/api/projects/([0-9a-f]+)/git", path)
