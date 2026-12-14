@@ -114,6 +114,15 @@
         <button class="btn sm" id="staleReload">立即刷新</button>
       </div></div>
     </div>
+    <!-- 后端进程没了（关了那个黑窗口 / 自己挂掉）：页面还活着，但请求全部石沉大海 -->
+    <div class="envbar svc-down" id="svcBar" hidden>
+      <div class="env-in"><div class="env-row">
+        <svg class="ico"><use href="#i-alert"></use></svg>
+        <span class="env-txt">连不上后台服务，项目管家应该已经退出了（关掉那个黑窗口就会退）。
+          <strong>项目清单都在硬盘上，没丢。</strong>重新打开它，再点「重试」。</span>
+        <button class="btn sm" id="svcRetry">重试</button>
+      </div></div>
+    </div>
     <div class="content" id="content"></div>
   </main>
 </div>

@@ -662,6 +662,21 @@ class TestDataSafety(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertTrue(r["error"])
 
+    def test_upsert_without_save_defers_write(self):
+        """save=False 时不落盘，留给批量导入最后存一次。
+
+        扫描导入一次能进十几个项目，逐个 save_store() 会连写十几份备份快照，
+        backups/ 里三十份全是同一份清单 —— 有用的是「导入前那一份」。
+        """
+        server.upsert_project({"path": str(self.tmp / "r1"), "name": "r1"}, save=False)
+        server.upsert_project({"path": str(self.tmp / "r2"), "name": "r2"}, save=False)
+        self.assertEqual(len(server._STORE["projects"]), 2)
+        self.assertFalse(server.STORE_FILE.exists(), "save=False 不该碰磁盘")
+        self.assertEqual(server.list_backups(), [])
+
+        server.save_store()                      # 调用方收尾时一次性写
+        self.assertTrue(server.STORE_FILE.exists())
+
     def test_save_creates_backup(self):
         """第二次保存时，磁盘上那一版应该被留底。"""
         self.seed("a")

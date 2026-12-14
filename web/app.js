@@ -854,13 +854,18 @@ async function importScan() {
   btn.disabled = true;
   btn.textContent = '导入中…';
   try {
-    await api('/api/scan/import', { items: pick });
+    // 导入虽然是纯本机操作（毫秒级），但项目多时会顺带算语言、写清单，
+    // 给足 60 秒；真超时了也要把按钮还原，不然界面会一直停在「导入中…」。
+    await api('/api/scan/import', { items: pick }, 60000);
     $('#scanOverlay').hidden = true;
     await loadState();
     silentProbe();
   } catch (e) {
     toast(e.message, true);
+    // 关键：无论什么原因失败，按钮都要回到可点的样子
     btn.disabled = false;
+    updateImportLabel();
+    svcCheckSoon();      // 顺手探一下服务还在不在，挂了就亮提示条
   }
 }
 
@@ -2359,13 +2364,48 @@ async function checkStale() {
   if (v !== WEB_VER) $('#staleBar').hidden = false;
 }
 
+/* ───────── 服务还活着吗 ─────────
+   后端进程被杀掉时（关掉那个黑窗口、或者它自己挂了），这一页还在，
+   但所有请求都石沉大海 —— 最坑的表现就是按钮永远停在「导入中…」，
+   让人以为是「慢」，其实是根本没人接。所以每 10 秒敲一次门。 */
+let SVC_DOWN = false;
+
+async function svcCheck() {
+  let alive = false;
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 4000);
+    const res = await fetch('/api/ping', { cache: 'no-store', signal: ctl.signal });
+    clearTimeout(t);
+    alive = res.ok;
+  } catch {
+    alive = false;
+  }
+  const bar = $('#svcBar');
+  if (alive) {
+    if (SVC_DOWN) {                 // 刚恢复：把提示收起来，顺手补一次数据
+      SVC_DOWN = false;
+      if (bar) bar.hidden = true;
+      loadState().then(() => silentProbe()).catch(() => {});
+    }
+    return;
+  }
+  SVC_DOWN = true;
+  if (bar) bar.hidden = false;
+}
+
+// 请求刚失败时立刻复核一次，别等下一个 10 秒周期
+function svcCheckSoon() { setTimeout(svcCheck, 250); }
+
 async function boot() {
   initTheme();
   bind();
   checkEnv();                 // 不 await：环境自检慢一点也不该拖住首屏
   $('#staleReload')?.addEventListener('click', () => location.reload());
+  $('#svcRetry')?.addEventListener('click', svcCheck);
   checkStale();               // 记下打开时那一版
   setInterval(checkStale, 60000);
+  setInterval(svcCheck, 10000);
   // 支持 ?filter=dirty 直达某个筛选（跟 ?theme= 一样，方便收藏和截图）
   const want = new URLSearchParams(location.search).get('filter');
   if (want && NAVS.some((n) => n.id === want)) S.filter = want;
@@ -2379,6 +2419,7 @@ async function boot() {
       <div class="empty-ico">${icon('i-close')}</div>
       <h3>连不上本地服务</h3>
       <p>${esc(e.message)}</p></div>`;
+    svcCheckSoon();            // 首屏就没连上，立刻亮提示条说明原因
   }
 }
 

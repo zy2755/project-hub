@@ -326,6 +326,9 @@ body {
   flex-wrap: wrap;
 }
 .env-row .ico { width: 15px; height: 15px; flex: none; color: var(--amber); }
+/* 服务断开：用红色，和「缺 git」那种可继续用的黄色提示区分开 */
+.svc-down .env-in { border-color: rgba(221, 59, 59, .38); background: rgba(221, 59, 59, .08); }
+.svc-down .env-row .ico { color: var(--red); }
 .env-txt { flex: 1; min-width: 200px; }
 .env-cmd {
   font-family: "Cascadia Mono", Consolas, "SF Mono", monospace;

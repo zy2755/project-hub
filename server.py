@@ -2202,7 +2202,13 @@ def find_project(pid: str) -> dict | None:
     return None
 
 
-def upsert_project(payload: dict, pid: str | None = None) -> dict:
+def upsert_project(payload: dict, pid: str | None = None, save: bool = True) -> dict:
+    """
+    save=False 时不落盘，留给调用方批量写完一次存。
+
+    扫描导入一次要进十几个项目，逐个 save_store() 会连写十几份备份快照，
+    既慢又把 backups/ 刷满 —— 真正有用的是「导入前那一份」。
+    """
     path = (payload.get("path") or "").strip().strip('"')
     if not path:
         raise ValueError("本地路径不能为空")
@@ -2237,8 +2243,9 @@ def upsert_project(payload: dict, pid: str | None = None) -> dict:
         rec["language"] = str(lang).strip()
         if "favorite" in payload:
             rec["favorite"] = bool(payload["favorite"])
-        save_store()
-        _PROBE_CACHE.pop(rec["id"], None)
+        if save:
+            save_store()
+            _PROBE_CACHE.pop(rec["id"], None)
     return rec
 
 
@@ -3140,18 +3147,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/scan/import":
             items = payload.get("items") or []
             added = 0
-            for it in items:
-                try:
-                    upsert_project({
-                        "path": it.get("path"),
-                        "name": it.get("name"),
-                        "github": it.get("github"),
-                        "language": it.get("language"),
-                        "tags": it.get("tags") or [],
-                    })
-                    added += 1
-                except ValueError:
-                    continue
+            added_ids: list[str] = []
+            # 整批只落盘一次：8 个项目写成 8 次会连刷 8 份备份，还慢
+            with _LOCK:
+                for it in items:
+                    try:
+                        rec = upsert_project({
+                            "path": it.get("path"),
+                            "name": it.get("name"),
+                            "github": it.get("github"),
+                            "language": it.get("language"),
+                            "tags": it.get("tags") or [],
+                        }, save=False)
+                        added_ids.append(rec["id"])
+                        added += 1
+                    except ValueError:
+                        continue
+                if added:
+                    save_store()
+                    for rid in added_ids:
+                        _PROBE_CACHE.pop(rid, None)
             return self._ok({"added": added}, f"已导入 {added} 个项目")
 
         if path == "/api/pick-folder":
