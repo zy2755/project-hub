@@ -815,6 +815,27 @@ class TestGitOutgoing(unittest.TestCase):
         self.assertEqual(d["count"], 2)
         self.assertEqual(len(d["commits"]), 2)
 
+    def test_reports_commits_waiting_on_remote(self):
+        """远程有本地没拉的提交时要给出 behind 数，前端据此提醒先拉取、别白推。"""
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.remote), str(other)],
+                       check=True, capture_output=True, timeout=60, **self._kw)
+        (other / "remote-only.txt").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(other), "add", "."],
+                       check=True, capture_output=True, timeout=60, **self._kw)
+        subprocess.run(["git", "-C", str(other),
+                        "-c", "user.name=别人", "-c", "user.email=o@example.com",
+                        "commit", "-q", "-m", "远程新提交"],
+                       check=True, capture_output=True, timeout=60, **self._kw)
+        subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"],
+                       check=True, capture_output=True, timeout=60, **self._kw)
+        self._run("fetch", "-q", "origin")
+
+        d = server.git_outgoing(self._rec())
+        self.assertTrue(d["ok"], d.get("error"))
+        self.assertEqual(d["count"], 1)     # 本地领先 1
+        self.assertEqual(d["behind"], 1)    # 远程也领先 1，直接推会被拒
+
 
 class TestHttpGetRoutes(unittest.TestCase):
     """

@@ -802,6 +802,7 @@ def git_outgoing(record: dict) -> dict:
         "remote": record.get("github") or "",
         "slug": record.get("github") or "",
         "count": 0,
+        "behind": 0,
         "commits": [],
         "stat": {"files": 0, "add": 0, "del": 0},
         "no_upstream": False,
@@ -848,6 +849,17 @@ def git_outgoing(record: dict) -> dict:
         out["count"] = int((_git(path, "rev-list", "--count", rng, timeout=10) or "0").strip() or 0)
     except ValueError:
         out["count"] = 0
+
+    # 远程有没有本地还没拉的提交。有的话 git push 必然被拒（fetch first）——
+    # 提前算出来，预览里就能直接提醒「先拉取」，别让人点了推送才吃一个红字。
+    # 用的只是本地上游引用，可能略旧，真判断仍以 git push 为准。
+    behind_ref = up or (f"origin/{branch}" if out["no_upstream"] else None)
+    if behind_ref:
+        try:
+            out["behind"] = int((_git(path, "rev-list", "--count", f"HEAD..{behind_ref}",
+                                     timeout=10) or "0").strip() or 0)
+        except ValueError:
+            out["behind"] = 0
 
     # 列表给够但别无限给：一千个提交铺出来，前端渲染和眼睛都受不了
     LIMIT = 80

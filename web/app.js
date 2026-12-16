@@ -251,6 +251,10 @@ function renderPushPreview() {
   $('#pushSum').innerHTML = sum.join('');
 
   let note = '';
+  if (d.behind > 0) {
+    note += `<div class="push-note push-warn">远程还有 <b>${d.behind}</b> 个你本地没有的提交，`
+      + `现在推会被 GitHub 拒绝。先点「拉取」把远程的更新并进来，再推送。</div>`;
+  }
   if (d.no_upstream) {
     note += `<div class="push-note">这条分支还没有上游，推送会新建 `
       + `<b>origin/${esc(branch)}</b> 并把它设为跟踪分支。</div>`;
@@ -265,6 +269,12 @@ function renderPushPreview() {
     $('#pushList').innerHTML = '<div class="push-empty">本地和远程已经一致，没有要推的提交</div>';
     btn.disabled = true;
     btn.textContent = '没有可推送的提交';
+    return;
+  }
+  if (d.behind > 0) {
+    // 远程领先时推送必被拒，直接把确认按钮关掉并说明原因，别让人白推一趟
+    btn.disabled = true;
+    btn.textContent = '先拉取再推送';
     return;
   }
 
@@ -1148,6 +1158,7 @@ const CM = {
   busy: null,
   open: new Set(),      // 哪些文件展开了 diff
   diffs: new Map(),     // path -> 已拉到的 diff，重复点开不用再请求
+  err: '',              // 提交/推送失败的说明，常驻在弹窗里（toast 两秒就没了，不够看）
 };
 
 // 状态字母配色，跟 .cm-st.* 对应
@@ -1160,6 +1171,7 @@ async function openCommit(p) {
   CM.busy = null;
   CM.open = new Set();
   CM.diffs = new Map();
+  CM.err = '';
   $('#cmTitle').textContent = p.name;
   $('#cmSub').textContent = p.path || '';
   $('#cmMsg').value = '';
@@ -1196,6 +1208,14 @@ function renderCommit() {
   if (modal) modal.dataset.mode = !d.is_git ? 'error' : (hasChanges ? 'edit' : 'sync');
   const closeBtn = document.querySelector('.modal-foot [data-close-commit]');
   if (closeBtn) closeBtn.textContent = hasChanges ? '取消' : '关闭';
+
+  // 提交/推送失败的说明（尤其是「提交成功但推送没成功」）要常驻在弹窗里，
+  // 只弹 2 秒的 toast 很容易没看清就消失，让人以为按钮没反应。
+  const errBox = $('#cmError');
+  if (errBox) {
+    errBox.hidden = !CM.err;
+    errBox.textContent = CM.err || '';
+  }
 
   if (!d.is_git) {
     $('#cmSync').innerHTML = '';
@@ -1388,6 +1408,7 @@ async function runCommit(push) {
   if (!CM.picked.size) return toast('至少勾选一个文件', true);
 
   CM.busy = push ? 'commitpush' : 'commit';
+  CM.err = '';
   renderCommit();   // 先把按钮置灰，免得手快连点两次提示「没有可提交的改动」
 
   try {
@@ -1398,16 +1419,19 @@ async function runCommit(push) {
       push,
     });
     if (res.error) {
-      // 提交成功了、只是推送失败：本地提交是留着的，得说清楚，别让人以为白干
-      toast(res.error, true);
+      // 提交成功了、只是推送失败：本地提交是留着的，得说清楚，别让人以为白干。
+      // 弹窗保持打开，把原因常驻显示出来 —— 光靠 toast 两秒就没了。
+      CM.err = res.error;
       CM.detail = res.detail;
       CM.picked = new Set((res.detail.files || []).map((f) => f.path));
+      toast(res.error, true);
     } else {
       $('#commitOverlay').hidden = true;   // 成功提示由 api() 统一弹
     }
     await loadState();
     silentProbe();
   } catch (e) {
+    CM.err = e.message;
     toast(e.message, true);
   } finally {
     CM.busy = null;
@@ -1421,6 +1445,7 @@ async function runSync(action) {
   const wasAll = CM.picked.size === before.length;   // 用户是全选状态吗
 
   CM.busy = action;
+  CM.err = '';
   renderCommit();
 
   try {
@@ -1435,6 +1460,7 @@ async function runSync(action) {
     // 只 loadState() 读的是旧缓存，会出现「推完了还显示待推送」。
     await silentProbe();
   } catch (e) {
+    CM.err = e.message;
     toast(e.message, true);
   } finally {
     CM.busy = null;

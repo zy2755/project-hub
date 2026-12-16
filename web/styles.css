@@ -1248,6 +1248,19 @@ body {
   font-size: 12.5px;
   line-height: 1.7;
 }
+
+/* 提交/推送失败的说明：常驻在弹窗里，不随 toast 一起消失 */
+.cm-error {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(224, 62, 62, .12);
+  border: 1px solid rgba(224, 62, 62, .28);
+  color: #e05555;
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-word;
+}
 .cm-empty .ico { width: 26px; height: 26px; margin: 0 auto 8px; color: var(--green); }
 
 /* 干净 / 非仓库时把「不能用的东西」收起来，别摆一堆点不动的按钮 */
@@ -1936,6 +1949,10 @@ body {
   line-height: 1.55;
 }
 .push-note b { font-weight: 700; }
+.push-note.push-warn {
+  background: rgba(224, 62, 62, .12);
+  color: #e05555;
+}
 
 .push-loading,
 .push-empty {
