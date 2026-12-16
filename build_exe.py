@@ -6,10 +6,11 @@
     python build_exe.py              打一个 dist/ProjectHub.exe
     python build_exe.py --icon-only  只重新生成 assets/app.ico
 
-为什么自己画图标：
-    这台机器没装 Pillow，而 PyInstaller 需要一个 .ico。与其为了一个图标去装
-    一整套图像库，不如直接用 zlib 手写 PNG / ICO —— 形状简单（圆角方块 + 文件夹），
-    几十行就够，还省掉了构建时的额外依赖。
+图标从哪来：
+    母版是 assets/icon.svg（矢量），生成流水线在 tools/make_icon.py ——
+    浏览器光栅化成 1024 母版 → 预乘 alpha 缩出各尺寸 → 打包成多尺寸 app.ico。
+    以前这里是「用代码画一个圆角方块 + 文件夹」，因为当时机器上没装图像库；
+    现在图标要有渐变、投影和分支标记，手写像素已经不划算了。
 
 打包后的目录关系（这点很关键）：
     web/    → 被塞进 exe 内部的临时解压目录，每次启动路径都变（server.py 里的 RES_DIR）
@@ -19,11 +20,8 @@
 
 from __future__ import annotations
 
-import math
-import struct
 import subprocess
 import sys
-import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -31,121 +29,20 @@ ASSETS = ROOT / "assets"
 ICO = ASSETS / "app.ico"
 WEB = ROOT / "web"
 EXE_NAME = "ProjectHub"
-
-# 图标配色：跟界面主色一致（靛蓝），文件夹用白
-BG_TOP = (99, 91, 240)
-BG_BOTTOM = (67, 56, 202)
-FG = (255, 255, 255)
+ICON_TOOL = ROOT / "tools" / "make_icon.py"
 
 
-# ─────────────────────────── 画图标 ───────────────────────────
+# ─────────────────────────── 图标 ───────────────────────────
 
-def _round_rect(x: float, y: float, x0: float, y0: float,
-                x1: float, y1: float, r: float) -> bool:
-    """点 (x,y) 是否落在圆角矩形里。"""
-    if x < x0 or x > x1 or y < y0 or y > y1:
-        return False
-    cx = min(max(x, x0 + r), x1 - r)
-    cy = min(max(y, y0 + r), y1 - r)
-    return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
-
-
-def _shade(s: int) -> list[bytes]:
-    """
-    生成 size×size 的 RGBA 像素行。
-
-    每个像素取 3×3 个采样点，按「预乘 alpha」累加再还原 —— 这样圆角和外轮廓
-    是平滑过渡的，不会出现锯齿。直接拿中心点判断颜色、只对 alpha 做平均，
-    边缘会出现「半透明但颜色是纯内部色」的硬边。
-    """
-    out: list[bytes] = []
-    for py in range(s):
-        row = bytearray()
-        for px in range(s):
-            sr = sg = sb = sa = 0.0
-            for sy in range(3):
-                for sx in range(3):
-                    x = (px + (sx + 0.5) / 3) / s
-                    y = (py + (sy + 0.5) / 3) / s
-                    if _is_folder(x, y):
-                        col, a = FG, 255.0
-                    elif _is_bg(x, y):
-                        col, a = _bg_at(y), 255.0
-                    else:
-                        continue
-                    sr += col[0] * a
-                    sg += col[1] * a
-                    sb += col[2] * a
-                    sa += a
-            if sa <= 0:
-                row += b"\x00\x00\x00\x00"
-                continue
-            row += bytes((
-                round(sr / sa), round(sg / sa), round(sb / sa),
-                round(sa / 9),                     # 9 个采样，覆盖率即 alpha
-            ))
-        out.append(bytes(row))
-    return out
-
-
-def _bg_at(y: float) -> tuple[int, int, int]:
-    """底板颜色竖向渐变。"""
-    t = min(1.0, max(0.0, y))
-    return tuple(round(BG_TOP[i] + (BG_BOTTOM[i] - BG_TOP[i]) * t) for i in range(3))
-
-
-def _is_bg(x: float, y: float) -> bool:
-    """底板：0.06~0.94 的圆角方块。"""
-    return _round_rect(x, y, 0.06, 0.06, 0.94, 0.94, 0.20)
-
-
-def _is_folder(x: float, y: float) -> bool:
-    """白色文件夹：上面一个小标签，下面一个主体。"""
-    tab = _round_rect(x, y, 0.26, 0.30, 0.50, 0.42, 0.035)
-    body = _round_rect(x, y, 0.26, 0.375, 0.74, 0.70, 0.045)
-    return tab or body
-
-
-def _png(rows: list[bytes], s: int) -> bytes:
-    raw = b"".join(b"\x00" + r for r in rows)
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", s, s, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 9))
-            + chunk(b"IEND", b""))
-
-
-def _ico(rows: list[bytes], s: int) -> bytes:
-    """
-    32 位 BMP 版 ICO。
-
-    没用更省体积的「PNG 压缩 ICO」—— 那个格式要求 Vista 以上，而 PyInstaller
-    往 exe 里塞图标走的是老 win32 API，对 PNG 压缩的条目支持不稳。BMP 版笨重些，
-    但一定能用。
-    """
-    xor = bytearray()
-    for y in range(s - 1, -1, -1):          # BMP 是自下而上存的
-        row = rows[y]
-        for x in range(s):
-            r, g, b, a = row[x * 4:x * 4 + 4]
-            xor += bytes((b, g, r, a))
-    mask_stride = ((s + 31) // 32) * 4
-    mask = bytes(mask_stride * s)           # 全 0：没有"透明"位，alpha 说了算
-    head = struct.pack("<IiiHHIIiiII", 40, s, s * 2, 1, 32, 0, len(xor) + len(mask), 0, 0, 0, 0)
-    img = head + bytes(xor) + mask
-    return (struct.pack("<HHH", 0, 1, 1)
-            + struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(img), 22)
-            + img)
-
-
-def make_icon(size: int = 256) -> Path:
-    ASSETS.mkdir(parents=True, exist_ok=True)
-    rows = _shade(size)
-    (ASSETS / "app.png").write_bytes(_png(rows, size))
-    ICO.write_bytes(_ico(rows, size))
-    print(f"图标已生成：{ICO.relative_to(ROOT)}（{ICO.stat().st_size // 1024} KB）")
+def make_icon() -> Path:
+    """调 tools/make_icon.py 重新生成 assets/app.ico（顺带刷新各尺寸 PNG）。"""
+    if not ICON_TOOL.is_file():
+        print(f"[x] 找不到图标流水线：{ICON_TOOL}")
+        raise SystemExit(1)
+    code = subprocess.call([sys.executable, str(ICON_TOOL)], cwd=str(ROOT))
+    if code != 0 or not ICO.is_file():
+        print("[x] 图标生成失败，看上面的报错")
+        raise SystemExit(1)
     return ICO
 
 

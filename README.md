@@ -1,3 +1,5 @@
+<img src="assets/icon-128.png" width="96" alt="项目管家图标">
+
 # 项目管家 · Project Hub
 
 > 管「本地项目文件夹」和「对应 GitHub 仓库」的对应关系。
