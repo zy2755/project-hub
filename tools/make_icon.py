@@ -28,11 +28,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
+WEB = ROOT / "web"
 SVG = ASSETS / "icon.svg"
 ICO = ASSETS / "app.ico"
 
 # Windows 实际会用到的尺寸：任务栏 16/24/32，资源管理器大图标 48/64/128/256
 SIZES = [16, 24, 32, 48, 64, 128, 256]
+
+# 网页拿来做 favicon 的尺寸。任务栏图标是 Edge --app 窗口从 favicon 取的：
+# 高 DPI 下（125% / 150% / 200%）需要的像素是 40 / 48 / 64，只给 16 和 32
+# 的话 Chromium 只能拿 32 那张硬放大 —— 这就是任务栏图标发糊的根源。
+WEB_ICON_SIZES = [16, 24, 32, 48, 64, 128, 256]
 
 # 只光栅化这一张母版，其余尺寸由它缩小而来（Edge 视口有最小尺寸，小图截不出来）
 MASTER = 1024
@@ -168,7 +174,23 @@ def build_ico(entries: list[tuple[int, bytes]]) -> bytes:
     return bytes(out)
 
 
+def sync_web_icons() -> None:
+    """把各尺寸 PNG 和矢量母版同步到 web/，供 index.html 的 favicon 引用。"""
+    WEB.mkdir(parents=True, exist_ok=True)
+    for size in WEB_ICON_SIZES:
+        src = ASSETS / f"icon-{size}.png"
+        if not src.is_file():
+            raise SystemExit(f"[x] 缺 {src.name}，先跑一遍完整生成")
+        shutil.copyfile(src, WEB / f"icon-{size}.png")
+    if SVG.is_file():
+        shutil.copyfile(SVG, WEB / "icon.svg")
+    print(f"[ok] web/ 图标已同步：{len(WEB_ICON_SIZES)} 个尺寸 + icon.svg")
+
+
 def main() -> int:
+    if "--sync-only" in sys.argv:
+        sync_web_icons()
+        return 0
     if not SVG.is_file():
         print(f"[x] 找不到矢量母版：{SVG}")
         return 1
@@ -193,6 +215,8 @@ def main() -> int:
 
     # 256 那张同时当 app.png，README / 社交预览图用
     shutil.copyfile(ASSETS / "icon-256.png", ASSETS / "app.png")
+
+    sync_web_icons()
 
     if "--preview" in sys.argv:
         make_preview()
