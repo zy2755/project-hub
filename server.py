@@ -494,9 +494,37 @@ _ST_KIND = {
 }
 
 
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                   "http_proxy", "https_proxy", "all_proxy")
+
+
+def _git_has_proxy_config() -> bool:
+    """~/.gitconfig 里有没有配 http(s).proxy。"""
+    for key in ("http.proxy", "https.proxy"):
+        try:
+            proc = subprocess.run(["git", "config", "--get", key],
+                                  capture_output=True, timeout=5, **NO_WINDOW)
+        except Exception:  # noqa: BLE001
+            return False
+        if proc.returncode == 0 and proc.stdout.strip():
+            return True
+    return False
+
+
 def _git_env() -> dict:
-    """给 git 子进程准备环境：禁用一切交互式等待。"""
+    """
+    给 git 子进程准备环境：禁用一切交互式等待。
+
+    另外：如果 git 自己已经配了代理（正常情况，用户装 Clash 那次就配好了），
+    就把从父进程继承来的 HTTP_PROXY/HTTPS_PROXY 等删掉。实测这两个环境变量
+    会盖过 gitconfig 里的 http.proxy —— 要是本项目恰好是从带了别的代理
+    （比如某个工具自己的临时端口）的终端里启动的，git 就会去走那个不该走的
+    代理，报 schannel: failed to receive handshake。让 gitconfig 当唯一口径。
+    """
     env = dict(os.environ)
+    if _git_has_proxy_config():
+        for key in _PROXY_ENV_KEYS:
+            env.pop(key, None)
     env["GIT_TERMINAL_PROMPT"] = "0"   # 不要问凭据，直接失败
     env["GIT_EDITOR"] = "true"         # 万不得已要拉编辑器时直接放行，别卡住
     env["GIT_SEQUENCE_EDITOR"] = "true"
@@ -582,6 +610,12 @@ def _friendly_git_error(text: str) -> str:
     if any(k in low for k in ("could not read username", "terminal prompts disabled",
                               "authentication failed", "invalid username or password")):
         return "需要 GitHub 凭据。在终端执行一次 gh auth setup-git，或配置 credential.helper 后再试。"
+    # TLS 握手失败：走代理时最常见的一种「网络看起来在、但连不上」。
+    # 原文是 schannel: failed to receive handshake, SSL/TLS connection failed，
+    # 直接甩给用户只会让人以为仓库坏了。放在通用连不上之前匹配。
+    if any(k in low for k in ("schannel", "failed to receive handshake", "ssl/tls connection failed",
+                              "ssl_connect", "gnutls_handshake", "handshake", "empty reply from server")):
+        return "连不上 GitHub：代理握手没成功（多半是节点抖了一下或刚断线）。在代理软件里换个节点或重启一下，再重试。"
     if any(k in low for k in ("could not resolve host", "connection timed out", "failed to connect",
                               "network is unreachable", "connection reset", "operation timed out")):
         return "连不上 GitHub。检查网络，或确认代理可用（git config --global http.proxy）。"

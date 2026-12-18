@@ -210,6 +210,39 @@ class ErrorMapTest(unittest.TestCase):
     def test_git_network_hint(self):
         self.assertIn("连不上", server._friendly_git_error("fatal: unable to access: connection timed out"))
 
+    def test_git_handshake_hint(self):
+        # 代理 TLS 握手失败：要翻成人话并给出「换节点/重启代理」的动作
+        raw = ("fatal: unable to access 'https://github.com/zy2755/zy2755.git': "
+               "schannel: failed to receive handshake, SSL/TLS connection failed")
+        msg = server._friendly_git_error(raw)
+        self.assertIn("握手", msg)
+        self.assertIn("节点", msg)
+        self.assertNotIn("schannel", msg)
+
+    def test_git_openssl_handshake_hint(self):
+        msg = server._friendly_git_error("error: openssl_connect: failed SSL handshake")
+        self.assertIn("握手", msg)
+
+    def test_git_empty_reply_hint(self):
+        self.assertIn("代理", server._friendly_git_error("error: Empty reply from server"))
+
+    def test_git_env_drops_inherited_proxy_when_config_exists(self):
+        # gitconfig 配了代理时，父进程带来的临时代理环境变量不能盖过它
+        from unittest import mock
+        fake = dict(os.environ, HTTPS_PROXY="http://127.0.0.1:9", http_proxy="http://127.0.0.1:9")
+        with mock.patch.dict(os.environ, fake, clear=True), \
+             mock.patch.object(server, "_git_has_proxy_config", return_value=True):
+            env = server._git_env()
+        self.assertNotIn("HTTPS_PROXY", env)
+        self.assertNotIn("http_proxy", env)
+
+    def test_git_env_keeps_env_proxy_without_config(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7890"}, clear=True), \
+             mock.patch.object(server, "_git_has_proxy_config", return_value=False):
+            env = server._git_env()
+        self.assertEqual(env.get("HTTPS_PROXY"), "http://127.0.0.1:7890")
+
     def test_git_nothing_to_commit(self):
         self.assertIn("没有可提交", server._friendly_git_error("nothing to commit, working tree clean"))
 
