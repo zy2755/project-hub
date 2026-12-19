@@ -1502,7 +1502,7 @@ PACK_SKIP = {
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def safe_asset_name(name: str, index: int = 1) -> str:
+def safe_asset_name(name: str, index: int = 1, fallback: str = "") -> str:
     """
     把文件名压成 GitHub 认的 ASCII 名字。
 
@@ -1513,14 +1513,19 @@ def safe_asset_name(name: str, index: int = 1) -> str:
          "中文 space 混合.png" → "space.png"
        我用 Python 直接打 REST 接口验证过，不是 gh 的问题，是服务端行为。
        所以上传前把名字转好 —— 复制到临时目录用新名字传，资产名才是对的。
-       转完主体为空（纯中文名）就用 asset-N 兜底。
+
+    转完主体为空（纯中文名）时：优先用调用方给的 fallback（发布时传的是
+    「仓库名-tag」，比如 chouzhen-v1.1.4），这样资产名一眼知道是什么；
+    没给 fallback 才退到 asset-N 兜底。用户在前端也能自己改最终名字。
     """
     base, ext = os.path.splitext(name or "")
     ext = _UNSAFE_NAME.sub("", ext)
     stem = _UNSAFE_NAME.sub("-", base).strip("-._")
     stem = re.sub(r"-{2,}", "-", stem)
     if not stem:
-        stem = f"asset-{index}"
+        hint = _UNSAFE_NAME.sub("-", fallback or "").strip("-._")
+        hint = re.sub(r"-{2,}", "-", hint)
+        stem = hint or f"asset-{index}"
     return f"{stem}{ext}"
 
 
@@ -1552,7 +1557,7 @@ def _pack_files(path: str) -> list[str]:
     return found
 
 
-def pack_project(path: str, tag: str) -> tuple[str, str, int]:
+def pack_project(path: str, tag: str, name_hint: str = "") -> tuple[str, str, int]:
     """
     把项目打成 zip。返回 (zip 路径, 错误信息, 文件数)。
 
@@ -1569,7 +1574,7 @@ def pack_project(path: str, tag: str) -> tuple[str, str, int]:
     # zip 内的目录名保留原文（解压出来还是看得懂的中文）
     # 但 zip 文件名必须是 ASCII，否则传上去会被 GitHub 剥成 ".zip"
     dir_name = os.path.basename(path.rstrip("\\/")) or "project"
-    file_base = safe_asset_name(dir_name)
+    file_base = safe_asset_name(dir_name, 1, name_hint)
     safe_tag = _UNSAFE_NAME.sub("-", tag).strip("-") or "release"
     out_dir = DATA_DIR / "_release"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1762,12 +1767,16 @@ def release_publish(record: dict, payload: dict) -> dict:
         }
 
     # 收资产：自动打包 + 用户挑的文件
+    # 纯中文文件名的资产要换成 ASCII；默认换成「仓库名-tag」（如 chouzhen-v1.1.4.exe），
+    # 一眼能认出来是什么，而不是没头没脑的 asset-1.exe。用户在前端也可以自己改名字。
+    repo_name = slug.split("/")[-1]
+    base_hint = f"{repo_name}-{tag}"
     assets: list[str] = []
     staged: list[str] = []      # 为了改名而临时复制的副本，传完就删
     renamed: list[dict] = []    # 名字被改过的，要如实告诉用户
     packed = 0
     if payload.get("auto_zip", True):
-        zp, err, packed = pack_project(path, tag)
+        zp, err, packed = pack_project(path, tag, base_hint)
         if err:
             return {"ok": False, "error": err}
         assets.append(zp)
@@ -1775,6 +1784,7 @@ def release_publish(record: dict, payload: dict) -> dict:
     used = {os.path.basename(a).lower() for a in assets}
     picked = [x.strip() for x in (payload.get("files") or [])
               if isinstance(x, str) and x.strip()]
+    custom_names = payload.get("names") if isinstance(payload.get("names"), list) else []
     for idx, fp in enumerate(picked, 1):
         if not os.path.isfile(fp):
             continue
@@ -1785,7 +1795,16 @@ def release_publish(record: dict, payload: dict) -> dict:
             pass
 
         orig = os.path.basename(fp)
-        safe = safe_asset_name(orig, idx)
+        ext_orig = os.path.splitext(orig)[1]
+        custom = custom_names[idx - 1] if idx - 1 < len(custom_names) else ""
+        custom = custom.strip() if isinstance(custom, str) else ""
+        if custom:
+            # 用户自己填了名字（只填写了主体没写扩展名时，沿用原文件扩展名）
+            if not os.path.splitext(custom)[1]:
+                custom += ext_orig
+            safe = safe_asset_name(custom, idx, base_hint)
+        else:
+            safe = safe_asset_name(orig, idx, base_hint)
         # 同一次上传里两个资产同名会被 GitHub 拒掉，加序号岔开
         stem, ext = os.path.splitext(safe)
         n = 2

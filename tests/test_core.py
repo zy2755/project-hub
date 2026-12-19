@@ -143,6 +143,15 @@ class AssetNameTest(unittest.TestCase):
     def test_ascii_untouched(self):
         self.assertEqual(server.safe_asset_name("app-1.0.exe"), "app-1.0.exe")
 
+    def test_pure_chinese_uses_repo_tag_hint(self):
+        # 发布时传的 fallback = 仓库名-tag，比 asset-1.exe 一眼看得出来历
+        self.assertEqual(server.safe_asset_name("抽帧小工具.exe", 1, "chouzhen-v1.1.4"),
+                         "chouzhen-v1.1.4.exe")
+        self.assertEqual(server.safe_asset_name("预览.png", 2, "我的仓库-v1.0.0"), "v1.0.0.png")
+
+    def test_ascii_name_ignores_hint(self):
+        self.assertEqual(server.safe_asset_name("app-1.0.exe", 1, "repo-v1"), "app-1.0.exe")
+
     def test_all_symbols(self):
         self.assertEqual(server.safe_asset_name("!!!.tar.gz"), "tar.gz")
 

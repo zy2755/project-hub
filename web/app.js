@@ -1564,7 +1564,7 @@ function renderRelease() {
 /* GitHub 会把资产名里的非 ASCII 字符直接删掉（"预览.png" 会变成 default.png），
    所以上传前要换成 ASCII 名。这里跟后端的 safe_asset_name 保持同一套规则，
    好让用户在点发布之前就能看到实际会用哪个名字。 */
-function safeAssetName(name, i = 1) {
+function safeAssetName(name, i = 1, fallback = '') {
   const s = String(name || '');
   const dot = s.lastIndexOf('.');
   let stem = dot > 0 ? s.slice(0, dot) : s;
@@ -1573,8 +1573,20 @@ function safeAssetName(name, i = 1) {
   stem = stem.replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/^[-._]+/, '').replace(/[-._]+$/, '')
     .replace(/-{2,}/g, '-');
-  if (!stem) stem = `asset-${i}`;
+  if (!stem) {
+    const hint = String(fallback || '').replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^[-._]+/, '').replace(/[-._]+$/, '').replace(/-{2,}/g, '-');
+    stem = hint || `asset-${i}`;
+  }
   return stem + ext;
+}
+
+/* 纯中文名的资产默认换成「仓库名-tag」，跟后端的 fallback 口径一致 */
+function relNameHint() {
+  const slug = (REL.state && REL.state.slug) || '';
+  const repo = slug.split('/').pop() || '';
+  const tag = ($('#relTag').value || '').trim() || 'release';
+  return repo ? `${repo}-${tag}` : tag;
 }
 
 function renderRelFiles() {
@@ -1584,20 +1596,24 @@ function renderRelFiles() {
     return;
   }
   let anyRenamed = false;
+  const hint = relNameHint();
   const rows = REL.files.map((f, i) => {
-    const safe = safeAssetName(f.name, i + 1);
-    const changed = safe !== f.name;
+    const auto = safeAssetName(f.name, i + 1, hint);
+    const changed = auto !== f.name;
+    const finalName = f.alias || auto;
     if (changed) anyRenamed = true;
     return `<div class="rel-file">
       ${icon('i-file')}
-      <span class="nm" title="${esc(f.path)}">${esc(f.name)}${
-        changed ? `<em>→ ${esc(safe)}</em>` : ''}</span>
+      <span class="nm" title="${esc(f.path)}"><span class="orig">${esc(f.name)}</span>${
+        changed ? `<em>→</em><input class="rel-alias" data-alias="${i}" value="${
+          esc(finalName)}" spellcheck="false" autocomplete="off"
+          title="实际传到 GitHub 的名字，只能字母、数字、. _ -">` : ''}</span>
       <span class="sz">${relSize(f.size)}</span>
       <button class="rm" data-rm="${i}" title="移除">${icon('i-close')}</button>
     </div>`;
   });
   box.innerHTML = rows.join('') + (anyRenamed
-    ? `<div class="rel-note">GitHub 不接受中文等非 ASCII 资产名，上面标出的才是实际传上去的名字</div>`
+    ? `<div class="rel-note">GitHub 不接受中文等非 ASCII 资产名，上面已换成 ASCII 名字；点名字可以改成你想要的（字母、数字、. _ -）</div>`
     : '');
 }
 
@@ -1727,6 +1743,7 @@ async function doPublish() {
       prerelease: $('#relPre').checked,
       auto_zip: autoZip,
       files: REL.files.map((f) => f.path),
+      names: REL.files.map((f) => f.alias || ''),
     });
 
     REL.state = d.state;
@@ -2085,6 +2102,33 @@ function bind() {
     REL.files.splice(Number(rm.dataset.rm), 1);
     renderRelFiles();
     if (!$('#relPicker').hidden) renderRelPicker();   // 勾选状态跟着变
+  });
+  // 被改写过的资产名可以手改：输入时随手记下，失焦时清洗成合法 ASCII
+  $('#relFiles').addEventListener('input', (e) => {
+    const inp = e.target.closest('.rel-alias');
+    if (!inp) return;
+    const i = Number(inp.dataset.alias);
+    const f = REL.files[i];
+    if (!f) return;
+    const auto = safeAssetName(f.name, i + 1, relNameHint());
+    const v = inp.value.trim();
+    f.alias = (!v || v === auto) ? '' : v;
+  });
+  $('#relFiles').addEventListener('change', (e) => {
+    const inp = e.target.closest('.rel-alias');
+    if (!inp) return;
+    const i = Number(inp.dataset.alias);
+    const f = REL.files[i];
+    if (!f) return;
+    const hint = relNameHint();
+    const auto = safeAssetName(f.name, i + 1, hint);
+    const clean = safeAssetName(inp.value.trim() || auto, i + 1, hint);
+    f.alias = (clean === auto) ? '' : clean;
+    inp.value = clean;
+  });
+  // tag 改了，纯中文名的默认资产名也跟着变（仓库名-tag）
+  $('#relTag').addEventListener('input', () => {
+    if (!$('#relOverlay').hidden && REL.files.length) renderRelFiles();
   });
   // 已有 release 里的草稿操作（发布 / 删除），列表是动态渲染的所以用委托
   $('#relHistory').addEventListener('click', (e) => {
