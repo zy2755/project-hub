@@ -968,5 +968,46 @@ class TestHttpGetRoutes(unittest.TestCase):
         self.assertEqual(len(body["data"]["projects"]), 1)
 
 
+class EdgeLaunchPlanTest(unittest.TestCase):
+    """edge_launch_plan：已开 Edge 就挂过去，没开才用独立精简配置冷启动。"""
+
+    URL = "http://127.0.0.1:18800/"
+    EXE = r"C:\x\msedge.exe"
+
+    def plan(self, pids, lean=0):
+        return server.edge_launch_plan(self.URL, self.EXE, pids, lean)
+
+    def test_user_edge_running_attaches_without_profile(self):
+        args, fresh = self.plan([100, 200])
+        self.assertFalse(fresh)
+        self.assertFalse(any(a.startswith("--user-data-dir=") for a in args))
+        self.assertIn(f"--app={self.URL}", args)
+
+    def test_cold_start_uses_lean_profile(self):
+        args, fresh = self.plan([])
+        self.assertTrue(fresh)
+        self.assertIn(f"--user-data-dir={server.EDGE_PROFILE_DIR}", args)
+        self.assertIn("--disable-component-extensions-with-background-pages", args)
+        self.assertIn("--disable-background-mode", args)
+
+    def test_own_lean_window_reused(self):
+        args, fresh = self.plan([300, 400], lean=300)
+        self.assertFalse(fresh)
+        self.assertIn(f"--user-data-dir={server.EDGE_PROFILE_DIR}", args)
+
+    def test_stale_lean_pid_with_user_edge_attaches(self):
+        args, fresh = self.plan([500], lean=300)
+        self.assertFalse(fresh)
+        self.assertFalse(any(a.startswith("--user-data-dir=") for a in args))
+
+    def test_parse_tasklist_csv(self):
+        txt = ('"msedge.exe","120","Console","1","50,000 K"\n'
+               '"msedge.exe","330","Console","1","88,000 K"\n')
+        self.assertEqual(server._parse_edge_pids(txt), [120, 330])
+
+    def test_parse_no_match(self):
+        self.assertEqual(server._parse_edge_pids("信息: 没有运行的任务匹配指定标准。"), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

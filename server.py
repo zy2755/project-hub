@@ -3313,6 +3313,87 @@ def pick_port() -> int:
     raise SystemExit("18800-18839 全被占用，请检查是不是开了太多实例。")
 
 
+# ── 窗口启动：用户开着 Edge 就挂过去，没开才独立精简启动 ──
+# 独立 profile 放在 data/ 下（data/ 本就不进版本库），不碰用户的 Edge 配置
+EDGE_PROFILE_DIR = DATA_DIR / "edge-profile"
+EDGE_PID_FILE = DATA_DIR / "edge-pid.json"
+
+# 「没开 Edge」时冷启动用的精简参数。实测（空 profile，本机 Edge 156）：
+#   默认 --app        17 进程 / 总工作集 929MB
+#   加这一组参数       10 进程 / 总工作集 528MB
+# 起决定作用的是 --disable-component-extensions-with-background-pages：
+# Edge 就算 --app 也会带起 5 个内置组件扩展的渲染进程（每个约 47MB），
+# --disable-extensions 拦不住它们；--disable-gpu 实测反而更费（547MB）。
+EDGE_LEAN_FLAGS = [
+    "--no-first-run", "--no-default-browser-check",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-mode",        # 关窗口后进程彻底退出，不留在后台
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--disable-default-apps",
+]
+
+
+def _parse_edge_pids(text: str) -> list[int]:
+    """从 tasklist 的 CSV 输出里抠出 msedge.exe 的进程号。"""
+    return [int(x) for x in re.findall(r'"msedge\.exe","(\d+)"', text or "", re.I)]
+
+
+def _edge_pids() -> list[int]:
+    """当前所有 msedge.exe 进程号；枚举失败就当没开（退回精简启动，总不会错）。"""
+    if not IS_WIN:
+        return []
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq msedge.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, timeout=6, **NO_WINDOW,
+        )
+    except Exception:  # noqa: BLE001  超时 / 找不到命令
+        return []
+    if proc.returncode != 0:
+        return []
+    return _parse_edge_pids(proc.stdout.decode("utf-8", "replace"))
+
+
+def _read_edge_pid() -> int:
+    try:
+        data = json.loads(EDGE_PID_FILE.read_text(encoding="utf-8"))
+        return int(data.get("pid") or 0)
+    except Exception:  # noqa: BLE001  文件不存在 / 内容坏了
+        return 0
+
+
+def _write_edge_pid(pid: int) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        EDGE_PID_FILE.write_text(json.dumps({"pid": pid}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def edge_launch_plan(url: str, exe: str, edge_pids: list[int],
+                     lean_pid: int = 0) -> tuple[list[str], bool]:
+    """
+    决定这次怎么开窗口：返回 (启动参数, 是否「冷启动的精简实例」)。
+
+    三种情况：
+    1. 用户自己开着 Edge（且我们起的精简窗口没在跑）
+       → 不带 --user-data-dir 的 --app，直接挂到现有进程，只多一个窗口（最省）
+    2. 我们的精简窗口还开着（lean_pid 还在进程表里）
+       → 继续带精简配置；Chromium 会交给已有实例处理，同样只多一个窗口
+    3. 一个 msedge 进程都没有 → 独立 profile + 精简参数冷启动
+    """
+    base = [exe, f"--app={url}", "--window-size=1360,900"]
+    pids = set(edge_pids)
+    lean_alive = bool(lean_pid) and lean_pid in pids
+    if pids and not lean_alive:
+        return base, False
+    lean = base + [f"--user-data-dir={EDGE_PROFILE_DIR}", *EDGE_LEAN_FLAGS]
+    return lean, not lean_alive
+
+
 def open_window(url: str) -> None:
     """优先用 Edge 的 --app 模式：没有地址栏、没有标签页，看起来就是个独立软件。"""
     if IS_WIN:
@@ -3323,10 +3404,12 @@ def open_window(url: str) -> None:
         ):
             if os.path.isfile(exe):
                 try:
-                    subprocess.Popen(
-                        [exe, f"--app={url}", "--window-size=1360,900"],
-                        **NO_WINDOW,
-                    )
+                    args, fresh = edge_launch_plan(url, exe, _edge_pids(), _read_edge_pid())
+                    proc = subprocess.Popen(args, **NO_WINDOW)
+                    if fresh:
+                        # 记下精简实例的主进程号：下次判断它还在不在，在就继续复用
+                        _write_edge_pid(proc.pid)
+                    log(f"打开窗口（{'独立精简' if fresh else '复用现有 Edge'}）：{url}")
                     return
                 except Exception:  # noqa: BLE001
                     break
